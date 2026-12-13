@@ -58,7 +58,10 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import com.example.auth.GoogleAuthManager
 import com.example.auth.authStateFlow
-import com.example.data.B2TransferRepository
+import com.example.data.B2CredentialsStore
+import com.example.data.DirectB2S3Client
+import com.example.data.InternalVaultMigrator
+import com.example.data.VaultCacheManager
 import com.example.data.VaultFirestoreRepository
 import com.example.model.AppScreen
 import com.example.model.MainTab
@@ -67,6 +70,7 @@ import com.example.ui.components.GlassCard
 import com.example.ui.components.VaultAtmosphereBackground
 import com.example.ui.components.VaultBottomBar
 import com.example.ui.components.VaultNavigationRail
+import com.example.ui.screens.CloudAccountScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.HomeScreen
 import com.example.ui.screens.LoginScreen
@@ -180,11 +184,16 @@ private fun AuthenticatedSkyVaultShell(
                 val app = checkNotNull(this[APPLICATION_KEY]) {
                     "APPLICATION_KEY missing from CreationExtras"
                 }
+                val appContext = app.applicationContext
                 val databaseId = app.getString(R.string.firestore_database_id)
                 val db = FirebaseFirestore.getInstance(databaseId)
+                val cacheManager = VaultCacheManager(appContext)
                 SkyVaultViewModel(
                     firestoreRepo = VaultFirestoreRepository(db),
-                    b2Repo = B2TransferRepository(app.applicationContext),
+                    credentialsStore = B2CredentialsStore(appContext),
+                    s3Client = DirectB2S3Client(appContext, cacheManager),
+                    cacheManager = cacheManager,
+                    internalMigrator = InternalVaultMigrator(appContext),
                     currentUserId = uid,
                     initialUser = initialProfile
                 )
@@ -274,6 +283,28 @@ private fun AuthenticatedSkyVaultShell(
             when (targetScreen) {
                 is AppScreen.Splash, is AppScreen.Login -> {
                     // Handled by SkyVaultRoot auth gate
+                }
+
+                is AppScreen.CloudAccount -> {
+                    VaultAtmosphereBackground {
+                        Scaffold(
+                            containerColor = Color.Transparent,
+                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+                        ) { innerPadding ->
+                            Box(modifier = Modifier.padding(innerPadding)) {
+                                CloudAccountScreen(
+                                    initialCredentials = state.b2Credentials,
+                                    connectionTestResult = state.b2ConnectionTestResult,
+                                    isTestingConnection = state.isTestingB2Connection,
+                                    onBack = viewModel::navigateBackFromSecondary,
+                                    onTestConnection = viewModel::testB2Connection,
+                                    onSaveCredentials = viewModel::saveB2Credentials,
+                                    onClearCredentials = viewModel::clearB2Credentials
+                                )
+                            }
+                        }
+                    }
                 }
 
                 is AppScreen.Trash -> {
@@ -389,7 +420,7 @@ private fun AuthenticatedSkyVaultShell(
                             UploadBottomSheet(
                                 transfers = state.transfers,
                                 storageSummary = state.storageSummary,
-                                isB2ServerConnected = state.isB2ServerConnected,
+                                isB2ServerConnected = state.isB2Connected,
                                 onDismiss = { viewModel.setUploadSheetVisible(false) },
                                 onEnqueuePickedFile = viewModel::enqueuePickedFile,
                                 onPause = viewModel::pauseTransfer,
@@ -475,7 +506,9 @@ private fun MainTabContent(
                 onSelectThemeMode = viewModel::setThemeMode,
                 onToggleReduceMotion = viewModel::setReduceMotionOverride,
                 onToggleDataSaver = viewModel::setDataSaverThumbnails,
-                onSaveServerUrl = viewModel::saveAndVerifyServerUrl,
+                onOpenCloudAccount = viewModel::openCloudAccount,
+                onClearCache = viewModel::clearLocalCache,
+                onMoveInternalFilesToCloud = viewModel::migrateInternalFilesToCloud,
                 onOpenTrash = viewModel::openTrash,
                 onSignOut = onSignOut
             )

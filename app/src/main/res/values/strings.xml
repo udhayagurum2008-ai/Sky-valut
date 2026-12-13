@@ -54,5 +54,19 @@
     <string name="settings_reduce_motion_desc">Minimize transitions, ring animations, and slide effects</string>
     <string name="settings_data_saver">Smart thumbnails</string>
     <string name="settings_data_saver_desc">Load lightweight previews to save mobile data</string>
+    <string name="settings_cloud_account_title">Cloud account</string>
+    <string name="settings_cloud_account_subtitle">Backblaze B2 S3 credentials encrypted with Android Keystore</string>
+    <string name="settings_clear_cache_title">Local preview cache</string>
+    <string name="settings_clear_cache_cta">Clear cache</string>
+    <string name="settings_move_to_cloud_title">Move to cloud</string>
+    <string name="settings_move_to_cloud_cta">Move to cloud</string>
+    <string name="cloud_account_key_id">Key ID</string>
+    <string name="cloud_account_app_key">Application Key</string>
+    <string name="cloud_account_bucket">Bucket name</string>
+    <string name="cloud_account_endpoint">S3 Endpoint URL</string>
+    <string name="cloud_account_test_btn">Test connection</string>
+    <string name="cloud_account_save_btn">Save credentials</string>
+    <string name="cloud_account_clear_btn">Clear saved credentials</string>
+    <string name="preview_open_with">Open with</string>
     <string name="settings_sign_out">Sign out</string>
 </resources>

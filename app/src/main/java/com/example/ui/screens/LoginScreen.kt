@@ -58,6 +58,7 @@ import androidx.compose.ui.unit.dp
 import androidx.credentials.CredentialManager
 import com.example.R
 import com.example.auth.GoogleAuthManager
+import com.example.auth.GoogleSignInError
 import com.example.ui.components.GlassCard
 import com.example.ui.components.SkyVaultLogoCanvas
 import com.example.ui.theme.SkyVaultTheme
@@ -75,7 +76,7 @@ fun LoginScreen(
     val reduceMotion = SkyVaultTheme.reduceMotion
 
     var isLoading by remember { mutableStateOf(false) }
-    var errorMessage by remember { mutableStateOf<String?>(null) }
+    var signInError by remember { mutableStateOf<GoogleSignInError?>(null) }
 
     val drift = if (reduceMotion) {
         0f
@@ -226,7 +227,7 @@ fun LoginScreen(
                     Button(
                         onClick = {
                             isLoading = true
-                            errorMessage = null
+                            signInError = null
                             GoogleAuthManager.signInWithGoogle(
                                 context = context,
                                 credentialManager = credentialManager,
@@ -235,9 +236,9 @@ fun LoginScreen(
                                     isLoading = false
                                     onAuthSuccess()
                                 },
-                                onAuthError = { msg ->
+                                onAuthError = { err ->
                                     isLoading = false
-                                    errorMessage = msg
+                                    signInError = err
                                 },
                                 onAuthCancelled = {
                                     isLoading = false
@@ -273,30 +274,41 @@ fun LoginScreen(
                         }
                     }
 
-                    errorMessage?.let { err ->
+                    signInError?.let { err ->
                         Spacer(modifier = Modifier.height(14.dp))
                         Surface(
                             shape = RoundedCornerShape(12.dp),
                             color = Color(0x2EF87171),
                             border = BorderStroke(1.dp, Color(0x66F87171)),
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("login_error_banner")
                         ) {
                             Row(
                                 modifier = Modifier.padding(12.dp),
-                                verticalAlignment = Alignment.CenterVertically
+                                verticalAlignment = Alignment.Top
                             ) {
                                 Icon(
                                     imageVector = Icons.Rounded.ErrorOutline,
                                     contentDescription = null,
                                     tint = Color(0xFFFCA5A5),
-                                    modifier = Modifier.size(18.dp)
+                                    modifier = Modifier
+                                        .padding(top = 2.dp)
+                                        .size(18.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
-                                Text(
-                                    text = err,
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = Color(0xFFFECACA)
-                                )
+                                Column(verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                    Text(
+                                        text = err.title,
+                                        style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+                                        color = Color(0xFFFEE2E2)
+                                    )
+                                    Text(
+                                        text = err.message,
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = Color(0xFFFECACA)
+                                    )
+                                }
                             }
                         }
                     }

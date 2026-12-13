@@ -1,0 +1,116 @@
+package com.example.data
+
+import android.content.Context
+import coil.Coil
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+
+/**
+ * Enforces a strict 200 MB LRU cap across all SkyVault local preview & media caches
+ * (PDF/text preview cache, video/media buffer cache, and Coil image disk cache).
+ * Only ever touches files strictly inside context.cacheDir.
+ */
+class VaultCacheManager(context: Context) {
+
+    private val appContext = context.applicationContext
+    private val previewCacheDir: File = File(appContext.cacheDir, "skyvault_previews").apply { mkdirs() }
+    private val mediaCacheDir: File = File(appContext.cacheDir, "skyvault_media_cache").apply { mkdirs() }
+    private val coilCacheDir: File = File(appContext.cacheDir, "image_cache")
+
+    fun previewFileFor(cacheKey: String, fileName: String): File {
+        previewCacheDir.mkdirs()
+        val ext = fileName.substringAfterLast('.', "").take(8).replace(Regex("[^a-zA-Z0-9]"), "")
+        val safeId = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80)
+        val target = File(previewCacheDir, if (ext.isNotEmpty()) "$safeId.$ext" else safeId)
+        if (target.exists()) {
+            target.setLastModified(System.currentTimeMillis())
+        }
+        return target
+    }
+
+    fun mediaCacheDir(): File {
+        mediaCacheDir.mkdirs()
+        return mediaCacheDir
+    }
+
+    fun touch(file: File) {
+        if (file.exists()) {
+            file.setLastModified(System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * Evicts oldest-accessed cache files (LRU by lastModified) until total size across
+     * preview, media, and image caches is strictly <= 200 MB.
+     */
+    suspend fun enforceLruCap(maxBytes: Long = MAX_CACHE_BYTES) = withContext(Dispatchers.IO) {
+        val allFiles = collectManagedCacheFiles()
+        var total = allFiles.sumOf { it.length() }
+        if (total <= maxBytes) return@withContext
+
+        // Oldest lastModified first (Least Recently Used)
+        val sortedByLru = allFiles.sortedBy { it.lastModified() }
+        for (file in sortedByLru) {
+            if (total <= maxBytes) break
+            val len = file.length()
+            if (safeDeleteInsideCacheDir(file)) {
+                total = (total - len).coerceAtLeast(0L)
+            }
+        }
+    }
+
+    suspend fun getTotalCacheBytes(): Long = withContext(Dispatchers.IO) {
+        collectManagedCacheFiles().sumOf { it.length() }
+    }
+
+    /**
+     * Clears all preview, media, and Coil image caches and returns total bytes freed.
+     */
+    suspend fun clearAllCaches(): Long = withContext(Dispatchers.IO) {
+        val before = collectManagedCacheFiles().sumOf { it.length() }
+        runCatching {
+            val loader = Coil.imageLoader(appContext)
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
+        }
+        listOf(previewCacheDir, mediaCacheDir, coilCacheDir).forEach { dir ->
+            if (dir.exists()) {
+                dir.walkBottomUp().forEach { f ->
+                    if (f != dir) {
+                        safeDeleteInsideCacheDir(f)
+                    }
+                }
+            }
+        }
+        previewCacheDir.mkdirs()
+        mediaCacheDir.mkdirs()
+        before
+    }
+
+    private fun collectManagedCacheFiles(): List<File> {
+        val roots = listOf(previewCacheDir, mediaCacheDir, coilCacheDir)
+        val result = mutableListOf<File>()
+        for (root in roots) {
+            if (!root.exists()) continue
+            root.walkTopDown()
+                .filter { it.isFile }
+                .forEach { result.add(it) }
+        }
+        return result
+    }
+
+    private fun safeDeleteInsideCacheDir(file: File): Boolean {
+        val canonicalCacheRoot = runCatching { appContext.cacheDir.canonicalFile }.getOrNull() ?: return false
+        val canonicalTarget = runCatching { file.canonicalFile }.getOrNull() ?: return false
+        val rootPrefix = canonicalCacheRoot.path.trimEnd(File.separatorChar) + File.separatorChar
+        if (!canonicalTarget.path.startsWith(rootPrefix)) {
+            return false
+        }
+        return runCatching { canonicalTarget.delete() }.getOrDefault(false)
+    }
+
+    companion object {
+        const val MAX_CACHE_BYTES: Long = 200L * 1024L * 1024L // Strict 200 MB LRU cap
+    }
+}

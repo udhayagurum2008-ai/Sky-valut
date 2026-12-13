@@ -25,28 +25,28 @@ import androidx.compose.material.icons.automirrored.rounded.Logout
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.rounded.AccessibilityNew
 import androidx.compose.material.icons.rounded.BrightnessAuto
+import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.CloudDone
+import androidx.compose.material.icons.rounded.CloudSync
+import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.DarkMode
 import androidx.compose.material.icons.rounded.DataSaverOn
-import androidx.compose.material.icons.rounded.Dns
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
-import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -58,6 +58,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.data.VaultCacheManager
 import com.example.model.VaultFormatters
 import com.example.ui.components.GlassCard
 import com.example.ui.theme.SkyVaultTheme
@@ -73,14 +74,18 @@ fun SettingsScreen(
     onSelectThemeMode: (ThemeMode) -> Unit,
     onToggleReduceMotion: (Boolean) -> Unit,
     onToggleDataSaver: (Boolean) -> Unit,
-    onSaveServerUrl: (String) -> Unit,
+    onOpenCloudAccount: () -> Unit,
+    onClearCache: () -> Unit,
+    onMoveInternalFilesToCloud: () -> Unit,
     onOpenTrash: () -> Unit,
     onSignOut: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colors = SkyVaultTheme.colors
     val summary = state.storageSummary
-    var serverUrlInput by remember(state.b2ServerUrl) { mutableStateOf(state.b2ServerUrl) }
+    val migration = state.migrationProgress
+    val cacheUsageFraction = (state.localCacheBytes.toFloat() / VaultCacheManager.MAX_CACHE_BYTES.toFloat())
+        .coerceIn(0f, 1f)
 
     Box(
         modifier = modifier.fillMaxSize(),
@@ -165,8 +170,81 @@ fun SettingsScreen(
                 }
             }
 
-            // Backblaze B2 Signing Server Endpoint (Public HTTPS URL only — zero secrets on device)
-            item(key = "settings_b2_server") {
+            // Cloud Account (Backblaze B2 S3 Direct Credentials)
+            item(key = "settings_cloud_account") {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    accentBorder = if (state.isB2Connected) colors.success.copy(alpha = 0.4f) else VaultCyan.copy(alpha = 0.35f),
+                    onClick = onOpenCloudAccount
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp)
+                            .testTag("settings_cloud_account_row"),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(
+                                    (if (state.isB2Connected) colors.success else VaultCyan).copy(alpha = 0.16f)
+                                ),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CloudSync,
+                                contentDescription = null,
+                                tint = if (state.isB2Connected) colors.success else VaultCyan,
+                                modifier = Modifier.size(24.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(id = R.string.settings_cloud_account_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Surface(
+                                    shape = CircleShape,
+                                    color = (if (state.isB2Connected) colors.success else colors.warning).copy(alpha = 0.16f)
+                                ) {
+                                    Text(
+                                        text = if (state.isB2Connected) "Connected" else "Setup",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = if (state.isB2Connected) colors.success else colors.warning,
+                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Spacer(modifier = Modifier.height(3.dp))
+                            Text(
+                                text = if (state.b2BucketName.isNotBlank()) {
+                                    "Bucket: ${state.b2BucketName} • Keystore AES-256-GCM"
+                                } else {
+                                    stringResource(id = R.string.settings_cloud_account_subtitle)
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.mutedText
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Open Cloud account settings",
+                            tint = colors.mutedText
+                        )
+                    }
+                }
+            }
+
+            // Local Cache (Strict 200 MB LRU Cap) + Clear Cache Button
+            item(key = "settings_cache") {
                 GlassCard(modifier = Modifier.fillMaxWidth()) {
                     Column(
                         modifier = Modifier
@@ -181,54 +259,176 @@ fun SettingsScreen(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Dns,
+                                    imageVector = Icons.Rounded.Storage,
                                     contentDescription = null,
                                     tint = VaultCyan,
                                     modifier = Modifier.size(20.dp)
                                 )
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
-                                    text = "B2 Signing Server",
+                                    text = stringResource(id = R.string.settings_clear_cache_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                            Text(
+                                text = "${VaultFormatters.formatSize(state.localCacheBytes)} / 200 MB",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = VaultCyan
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { cacheUsageFraction },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(6.dp)
+                                .clip(CircleShape),
+                            color = VaultCyan,
+                            trackColor = VaultCyan.copy(alpha = 0.16f)
+                        )
+                        Text(
+                            text = "Preview, PDF, and media caches automatically evict oldest files above 200 MB.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colors.mutedText
+                        )
+                        OutlinedButton(
+                            onClick = onClearCache,
+                            shape = RoundedCornerShape(12.dp),
+                            border = BorderStroke(1.dp, VaultCyan.copy(alpha = 0.5f)),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("settings_clear_cache_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.CleaningServices,
+                                contentDescription = null,
+                                tint = VaultCyan,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "${stringResource(id = R.string.settings_clear_cache_cta)} (${VaultFormatters.formatSize(state.localCacheBytes)})",
+                                color = VaultCyan
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Migrate Legacy App Internal Vault Files ("Move to cloud")
+            item(key = "settings_move_to_cloud") {
+                val hasInternalFiles = state.internalVaultFilesCount > 0
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    accentBorder = if (hasInternalFiles) VaultIndigo.copy(alpha = 0.45f) else null
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudUpload,
+                                    contentDescription = null,
+                                    tint = VaultIndigo,
+                                    modifier = Modifier.size(20.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = stringResource(id = R.string.settings_move_to_cloud_title),
                                     style = MaterialTheme.typography.titleMedium,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                             }
                             Surface(
                                 shape = CircleShape,
-                                color = (if (state.isB2ServerConnected) colors.success else colors.warning).copy(alpha = 0.15f)
+                                color = (if (hasInternalFiles) colors.warning else colors.success).copy(alpha = 0.16f)
                             ) {
                                 Text(
-                                    text = if (state.isB2ServerConnected) "Connected" else "Not Connected",
+                                    text = if (hasInternalFiles) {
+                                        "${state.internalVaultFilesCount} file${if (state.internalVaultFilesCount == 1) "" else "s"} (${VaultFormatters.formatSize(state.internalVaultTotalBytes)})"
+                                    } else {
+                                        "All clear"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (state.isB2ServerConnected) colors.success else colors.warning,
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                    color = if (hasInternalFiles) colors.warning else colors.success,
+                                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.dp)
                                 )
                             }
                         }
+
                         Text(
-                            text = "Public HTTPS URL of your Node.js signing server. B2 keys and ALLOWED_EMAILS remain strictly on the server.",
+                            text = if (hasInternalFiles) {
+                                "Move files saved in SkyVault's private internal app folder to Backblaze B2. Each file is verified via HEAD (HTTP 200 + exact size) before removing SkyVault's internal copy. Gallery, DCIM, and Downloads are never touched."
+                            } else {
+                                "No old files found in SkyVault's private internal folder. All new uploads stream directly to Backblaze B2."
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.mutedText
                         )
-                        OutlinedTextField(
-                            value = serverUrlInput,
-                            onValueChange = { serverUrlInput = it },
-                            placeholder = { Text("https://your-skyvault-server.run.app") },
-                            singleLine = true,
-                            shape = RoundedCornerShape(14.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .testTag("b2_server_url_input")
-                        )
-                        Button(
-                            onClick = { onSaveServerUrl(serverUrlInput) },
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                                .testTag("b2_server_save_button")
-                        ) {
-                            Text("Save & Verify Connection")
+
+                        if (migration.isRunning) {
+                            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                Text(
+                                    text = "Uploading ${migration.completedFiles + 1}/${migration.totalFiles}: ${migration.currentFileName}",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VaultCyan
+                                )
+                                LinearProgressIndicator(
+                                    progress = { migration.currentFileProgress },
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .height(6.dp)
+                                        .clip(CircleShape),
+                                    color = VaultIndigo,
+                                    trackColor = VaultIndigo.copy(alpha = 0.2f)
+                                )
+                            }
+                        } else if (!migration.lastSummary.isNullOrBlank()) {
+                            Text(
+                                text = migration.lastSummary,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (migration.failedCount > 0) colors.warning else colors.success
+                            )
+                        }
+
+                        if (hasInternalFiles) {
+                            Button(
+                                onClick = onMoveInternalFilesToCloud,
+                                enabled = !migration.isRunning && state.isB2Connected,
+                                shape = RoundedCornerShape(12.dp),
+                                colors = ButtonDefaults.buttonColors(containerColor = VaultIndigo),
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(48.dp)
+                                    .testTag("settings_move_to_cloud_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CloudUpload,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    text = if (!state.isB2Connected) {
+                                        "Configure Cloud account first"
+                                    } else if (migration.isRunning) {
+                                        "Moving files to B2…"
+                                    } else {
+                                        "${stringResource(id = R.string.settings_move_to_cloud_cta)} (${state.internalVaultFilesCount})"
+                                    },
+                                    color = Color.White
+                                )
+                            }
                         }
                     }
                 }
@@ -364,12 +564,12 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Zero-Trust Cloud Security",
+                                    text = "Direct Backblaze B2 Security",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "Live Google Sign-In • Per-user Firestore isolation • Server-verified short-lived B2 signed URLs",
+                                    text = "AWS SigV4 signed requests • Keystore AES-256-GCM • 6-hour streaming URLs • HEAD size verification",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.mutedText
                                 )
@@ -398,7 +598,7 @@ fun SettingsScreen(
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "${VaultFormatters.formatGbNumber(summary.usedBytes)} GB used of 1000 GB server-enforced limit",
+                                    text = "${VaultFormatters.formatGbNumber(summary.usedBytes)} GB used of 1000 GB limit",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.mutedText
                                 )

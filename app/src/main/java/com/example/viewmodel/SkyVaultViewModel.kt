@@ -2,10 +2,19 @@ package com.example.viewmodel
 
 import android.net.Uri
 import android.util.Log
+import android.webkit.MimeTypeMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
-import com.example.data.B2TransferRepository
-import com.example.data.MultipartUploadSession
+import com.example.data.B2ConnectionStatus
+import com.example.data.B2ConnectionTestResult
+import com.example.data.B2Credentials
+import com.example.data.B2CredentialsStore
+import com.example.data.B2ObjectEntry
+import com.example.data.B2SigV4Signer
+import com.example.data.DirectB2S3Client
+import com.example.data.InternalVaultMigrator
+import com.example.data.MigrationProgress
+import com.example.data.VaultCacheManager
 import com.example.data.VaultFirestoreRepository
 import com.example.model.AppScreen
 import com.example.model.FileFilter
@@ -30,6 +39,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import java.io.File
 import java.security.SecureRandom
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
 
 data class FolderSummaryStats(
@@ -44,8 +55,15 @@ data class SkyVaultUiState(
     val isLoadingSkeleton: Boolean = true,
     val syncError: String? = null,
     val accessDeniedMessage: String? = null,
-    val b2ServerUrl: String = "",
-    val isB2ServerConnected: Boolean = false,
+    val b2Credentials: B2Credentials? = null,
+    val b2BucketName: String = "",
+    val isB2Connected: Boolean = false,
+    val isTestingB2Connection: Boolean = false,
+    val b2ConnectionTestResult: B2ConnectionTestResult? = null,
+    val localCacheBytes: Long = 0L,
+    val internalVaultFilesCount: Int = 0,
+    val internalVaultTotalBytes: Long = 0L,
+    val migrationProgress: MigrationProgress = MigrationProgress(),
     val items: List<VaultItem> = emptyList(),
     val transfers: List<UploadTransfer> = emptyList(),
     val isUploadSheetVisible: Boolean = false,
@@ -133,6 +151,20 @@ data class SkyVaultUiState(
             guard++
         }
         return if (names.isEmpty()) "Vault" else "Vault / ${names.joinToString(" / ")}"
+    }
+
+    fun folderPrefixFor(parentFolderId: String?): String {
+        if (parentFolderId == null) return ""
+        val names = mutableListOf<String>()
+        var cursor: String? = parentFolderId
+        var guard = 0
+        while (cursor != null && guard < 16) {
+            val folder = items.find { it.id == cursor } ?: break
+            names.add(0, folder.name.trim('/'))
+            cursor = folder.parentFolderId
+            guard++
+        }
+        return names.filter { it.isNotBlank() }.joinToString("/")
     }
 
     fun collectDescendantIds(rootIds: Set<String>, includeTrashed: Boolean = false): Set<String> {
@@ -237,57 +269,53 @@ data class SkyVaultUiState(
 
 class SkyVaultViewModel(
     private val firestoreRepo: VaultFirestoreRepository,
-    private val b2Repo: B2TransferRepository,
+    private val credentialsStore: B2CredentialsStore,
+    private val s3Client: DirectB2S3Client,
+    private val cacheManager: VaultCacheManager,
+    private val internalMigrator: InternalVaultMigrator,
     private val currentUserId: String,
     initialUser: UserProfile
 ) : ViewModel() {
 
+    private val storedInitialCreds = credentialsStore.load()
+
     private val _uiState = MutableStateFlow(
         SkyVaultUiState(
             user = initialUser,
-            b2ServerUrl = b2Repo.getServerBaseUrl(),
-            isB2ServerConnected = false
+            b2Credentials = storedInitialCreds,
+            b2BucketName = storedInitialCreds?.normalizedBucket.orEmpty(),
+            isB2Connected = storedInitialCreds != null
         )
     )
     val uiState: StateFlow<SkyVaultUiState> = _uiState.asStateFlow()
 
     private val transferJobs = mutableMapOf<String, Job>()
-    private val multipartSessions = mutableMapOf<String, MultipartUploadSession>()
-    private val localUriCache = mutableMapOf<String, String>()
-    private val remoteThumbCache = mutableMapOf<String, String>()
+    private val transferObjectKeys = mutableMapOf<String, String>()
+    private var latestFirestoreItems: List<VaultItem> = emptyList()
+    private var latestB2Objects: List<B2ObjectEntry>? = null
     private var localTxCounter = 1
-    private var thumbnailRefreshJob: Job? = null
+    private var migrationJob: Job? = null
 
     init {
         bootstrapSession()
-        observeCloudVault()
+        observeFirestoreMetadata()
     }
 
     private fun bootstrapSession() {
         viewModelScope.launch {
             val u = _uiState.value.user
             firestoreRepo.ensureUserProfile(currentUserId, u.email, u.displayName)
-            verifyB2ServerConnection(showFeedback = false)
-            if (b2Repo.isServerConfigured()) {
-                b2Repo.purgeExpiredTrash().onSuccess { purged ->
-                    if (purged > 0) {
-                        showMessage("Auto-emptied $purged expired Trash item(s) older than 30 days")
-                    }
-                }
+            refreshCacheAndInternalFiles()
+            val creds = credentialsStore.load()
+            if (creds != null) {
+                refreshBucketFromB2(creds, showFeedback = false)
+            } else {
+                _uiState.update { it.copy(isLoadingSkeleton = false, isB2Connected = false) }
             }
         }
     }
 
-    private fun enrichItems(raw: List<VaultItem>): List<VaultItem> {
-        return raw.map { item ->
-            item.copy(
-                localUri = item.localUri ?: localUriCache[item.id],
-                remoteThumbnailUrl = remoteThumbCache[item.id] ?: item.remoteThumbnailUrl
-            )
-        }
-    }
-
-    private fun observeCloudVault() {
+    private fun observeFirestoreMetadata() {
         viewModelScope.launch {
             firestoreRepo.observeVaultItems(currentUserId)
                 .catch { error ->
@@ -295,111 +323,367 @@ class SkyVaultViewModel(
                         .filterIsInstance<FirebaseFirestoreException>()
                         .firstOrNull()
                     if (firestoreError == null && error is CancellationException) throw error
-                    val rootError = firestoreError ?: error
-                    Log.w(TAG, "Error observing vault items", rootError)
-                    _uiState.update {
-                        it.copy(
-                            isLoadingSkeleton = false,
-                            syncError = rootError.message ?: "Failed to sync cloud vault"
-                        )
-                    }
+                    Log.w(TAG, "Error observing Firestore metadata", firestoreError ?: error)
                 }
-                .collect { cloudItems ->
-                    val enriched = enrichItems(cloudItems)
-                    _uiState.update {
-                        it.copy(
-                            items = enriched,
-                            isLoadingSkeleton = false,
-                            syncError = null
-                        )
-                    }
-                    scheduleRemoteThumbnailRefresh(enriched)
+                .collect { cloudDocs ->
+                    latestFirestoreItems = cloudDocs
+                    reconcileAndPublishItems()
                 }
         }
     }
 
-    private fun scheduleRemoteThumbnailRefresh(items: List<VaultItem>) {
-        if (!_uiState.value.dataSaverThumbnails || !b2Repo.isServerConfigured()) return
-        val candidates = items.filter { item ->
-            !item.isTrashed &&
-                item.remoteThumbnailUrl == null &&
-                (item.b2ThumbnailKey != null || (item.type == VaultFileType.PHOTO && item.b2ObjectKey != null))
-        }.map { it.id }.take(50)
-
-        if (candidates.isEmpty()) return
-
-        thumbnailRefreshJob?.cancel()
-        thumbnailRefreshJob = viewModelScope.launch {
-            val signedMap = b2Repo.fetchBatchThumbnailUrls(candidates)
-            if (signedMap.isNotEmpty()) {
-                remoteThumbCache.putAll(signedMap)
-                _uiState.update { state ->
-                    state.copy(items = enrichItems(state.items))
-                }
+    /**
+     * Populates the file list directly from Backblaze B2 (ListObjectsV2 with pagination)
+     * whenever B2 credentials are configured, reconciling favourites/trash/share metadata
+     * from Firestore by exact B2 object key.
+     */
+    private suspend fun refreshBucketFromB2(creds: B2Credentials, showFeedback: Boolean) {
+        val result = s3Client.listAllObjects(creds)
+        result.onSuccess { entries ->
+            latestB2Objects = entries
+            _uiState.update {
+                it.copy(
+                    b2Credentials = creds,
+                    b2BucketName = creds.normalizedBucket,
+                    isB2Connected = true,
+                    isLoadingSkeleton = false,
+                    syncError = null,
+                    snackbarMessage = if (showFeedback) {
+                        val fileCount = entries.count { e ->
+                            !e.key.startsWith(DirectB2S3Client.THUMBNAIL_PREFIX) && !e.key.endsWith("/")
+                        }
+                        "Synced $fileCount file${if (fileCount == 1) "" else "s"} from B2 bucket \"${creds.normalizedBucket}\""
+                    } else it.snackbarMessage
+                )
+            }
+            reconcileAndPublishItems()
+        }.onFailure { err ->
+            Log.w(TAG, "Failed to list B2 bucket objects", err)
+            _uiState.update {
+                it.copy(
+                    isLoadingSkeleton = false,
+                    syncError = err.message ?: "Unable to sync Backblaze B2 bucket",
+                    snackbarMessage = if (showFeedback) (err.message ?: "B2 bucket sync failed") else it.snackbarMessage
+                )
             }
         }
     }
 
-    fun saveAndVerifyServerUrl(url: String) {
-        b2Repo.setServerBaseUrl(url)
-        remoteThumbCache.clear()
-        _uiState.update { it.copy(b2ServerUrl = b2Repo.getServerBaseUrl()) }
-        viewModelScope.launch {
-            verifyB2ServerConnection(showFeedback = true)
-        }
-    }
+    private fun reconcileAndPublishItems() {
+        val creds = _uiState.value.b2Credentials
+        val b2Objects = latestB2Objects
+        val showThumbs = _uiState.value.dataSaverThumbnails
 
-    private suspend fun verifyB2ServerConnection(showFeedback: Boolean) {
-        if (!b2Repo.isServerConfigured()) {
-            _uiState.update {
-                it.copy(
-                    isB2ServerConnected = false,
-                    accessDeniedMessage = null,
-                    snackbarMessage = if (showFeedback) "Cleared B2 server URL (Firestore metadata sync active)" else it.snackbarMessage
-                )
+        if (creds == null || b2Objects == null) {
+            // B2 not yet configured or first sync pending
+            if (creds == null) {
+                _uiState.update {
+                    it.copy(items = emptyList(), isLoadingSkeleton = false)
+                }
             }
             return
         }
 
-        b2Repo.verifyServerAccess()
-            .onSuccess { status ->
-                if (!status.allowed) {
-                    _uiState.update {
-                        it.copy(
-                            isB2ServerConnected = false,
-                            accessDeniedMessage = status.message ?: "Your Google account is not in ALLOWED_EMAILS."
-                        )
-                    }
+        val thumbKeys = b2Objects
+            .asSequence()
+            .map { it.key }
+            .filter { it.startsWith(DirectB2S3Client.THUMBNAIL_PREFIX) }
+            .toHashSet()
+
+        val firestoreByKey = latestFirestoreItems
+            .filter { !it.b2ObjectKey.isNullOrBlank() }
+            .associateBy { it.b2ObjectKey!! }
+
+        val folderItemsByPath = linkedMapOf<String, VaultItem>()
+        val fileItems = mutableListOf<VaultItem>()
+
+        fun ensureFolderHierarchy(folderPath: String, modifiedMs: Long): String? {
+            val clean = folderPath.trim('/')
+            if (clean.isEmpty()) return null
+            val segments = clean.split('/').filter { it.isNotBlank() }
+            var accPath = ""
+            var parentId: String? = null
+            for (seg in segments) {
+                accPath = if (accPath.isEmpty()) seg else "$accPath/$seg"
+                val folderKey = "$accPath/"
+                val existing = folderItemsByPath[accPath]
+                if (existing != null) {
+                    parentId = existing.id
                 } else {
-                    _uiState.update {
-                        it.copy(
-                            isB2ServerConnected = true,
-                            accessDeniedMessage = null,
-                            snackbarMessage = if (showFeedback) "Connected to Backblaze B2 Signing Server" else it.snackbarMessage
-                        )
-                    }
-                    scheduleRemoteThumbnailRefresh(_uiState.value.items)
+                    val fsMatch = firestoreByKey[folderKey]
+                    val folderId = fsMatch?.id ?: deterministicFolderId(accPath)
+                    val item = VaultItem(
+                        id = folderId,
+                        name = seg,
+                        type = VaultFileType.FOLDER,
+                        parentFolderId = parentId,
+                        sizeBytes = 0L,
+                        mimeType = "inode/directory",
+                        modifiedLabel = fsMatch?.modifiedLabel ?: formatRelativeDate(modifiedMs),
+                        modifiedEpochMs = fsMatch?.modifiedEpochMs ?: modifiedMs,
+                        isFavourite = fsMatch?.isFavourite ?: false,
+                        isTrashed = fsMatch?.isTrashed ?: false,
+                        trashedDaysLeft = fsMatch?.trashedDaysLeft ?: 30,
+                        b2ObjectKey = folderKey
+                    )
+                    folderItemsByPath[accPath] = item
+                    parentId = folderId
                 }
             }
-            .onFailure { err ->
+            return parentId
+        }
+
+        for (entry in b2Objects) {
+            if (entry.key.startsWith(DirectB2S3Client.THUMBNAIL_PREFIX)) continue
+
+            if (entry.key.endsWith("/")) {
+                ensureFolderHierarchy(entry.key.trimEnd('/'), entry.lastModifiedMs)
+                continue
+            }
+
+            val cleanKey = entry.key.trimStart('/')
+            if (cleanKey.isEmpty()) continue
+            val lastSlash = cleanKey.lastIndexOf('/')
+            val folderPath = if (lastSlash >= 0) cleanKey.substring(0, lastSlash) else ""
+            val fileName = if (lastSlash >= 0) cleanKey.substring(lastSlash + 1) else cleanKey
+            if (fileName.isBlank()) continue
+
+            val parentFolderId = ensureFolderHierarchy(folderPath, entry.lastModifiedMs)
+            val fsMatch = firestoreByKey[entry.key]
+            val mimeType = fsMatch?.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
+                ?: inferMimeTypeFromName(fileName)
+            val fileType = inferVaultFileType(fileName, mimeType)
+
+            val candidateThumbKey = fsMatch?.b2ThumbnailKey?.takeIf { it in thumbKeys }
+                ?: DirectB2S3Client.thumbnailKeyFor(entry.key).takeIf { it in thumbKeys }
+
+            val thumbUrl: String? = if (!showThumbs) {
+                null
+            } else if (candidateThumbKey != null) {
+                s3Client.presignGetUrl(creds, candidateThumbKey)
+            } else if (fileType == VaultFileType.PHOTO && entry.sizeBytes <= 8L * 1024L * 1024L) {
+                s3Client.presignGetUrl(creds, entry.key)
+            } else {
+                null
+            }
+
+            fileItems.add(
+                VaultItem(
+                    id = fsMatch?.id ?: deterministicObjectId(entry.key),
+                    name = fileName,
+                    type = fileType,
+                    parentFolderId = parentFolderId,
+                    sizeBytes = entry.sizeBytes,
+                    mimeType = mimeType,
+                    modifiedLabel = if (fsMatch?.isTrashed == true) {
+                        fsMatch.modifiedLabel
+                    } else {
+                        formatRelativeDate(entry.lastModifiedMs)
+                    },
+                    modifiedEpochMs = entry.lastModifiedMs,
+                    isFavourite = fsMatch?.isFavourite ?: false,
+                    isTrashed = fsMatch?.isTrashed ?: false,
+                    trashedDaysLeft = fsMatch?.trashedDaysLeft ?: 30,
+                    remoteThumbnailUrl = thumbUrl,
+                    durationLabel = fsMatch?.durationLabel,
+                    pageCount = fsMatch?.pageCount,
+                    shareLink = fsMatch?.shareLink,
+                    b2VersionsCount = fsMatch?.b2VersionsCount ?: 1,
+                    b2ObjectKey = entry.key,
+                    b2ThumbnailKey = candidateThumbKey
+                )
+            )
+        }
+
+        val combined = folderItemsByPath.values.toList() + fileItems
+        _uiState.update { state ->
+            // If currentFolderId no longer exists in B2, return safely to root
+            val validCurrentFolder = state.currentFolderId?.takeIf { fid ->
+                combined.any { it.id == fid && it.isFolder && !it.isTrashed }
+            }
+            state.copy(
+                items = combined,
+                currentFolderId = validCurrentFolder,
+                isLoadingSkeleton = false
+            )
+        }
+    }
+
+    // --- Cloud Account Settings (Backblaze B2 S3 Credentials) ---
+
+    fun openCloudAccount() {
+        _uiState.update {
+            val currentTab = (it.screen as? AppScreen.Main)?.tab ?: it.previousTab
+            it.copy(
+                screen = AppScreen.CloudAccount,
+                previousTab = currentTab,
+                b2ConnectionTestResult = null,
+                selectedIds = emptySet()
+            )
+        }
+    }
+
+    fun testB2Connection(credentials: B2Credentials) {
+        viewModelScope.launch {
+            _uiState.update {
+                it.copy(
+                    isTestingB2Connection = true,
+                    b2ConnectionTestResult = null
+                )
+            }
+            val result = s3Client.testConnection(credentials)
+            _uiState.update {
+                it.copy(
+                    isTestingB2Connection = false,
+                    b2ConnectionTestResult = result
+                )
+            }
+        }
+    }
+
+    fun saveB2Credentials(credentials: B2Credentials) {
+        viewModelScope.launch {
+            val validationError = credentials.validate()
+            if (validationError != null) {
                 _uiState.update {
                     it.copy(
-                        isB2ServerConnected = false,
-                        snackbarMessage = if (showFeedback) (err.message ?: "Unable to reach signing server") else it.snackbarMessage
+                        b2ConnectionTestResult = B2ConnectionTestResult(
+                            status = B2ConnectionStatus.NETWORK_ERROR,
+                            message = validationError
+                        )
                     )
                 }
+                return@launch
             }
+
+            _uiState.update { it.copy(isTestingB2Connection = true, b2ConnectionTestResult = null) }
+            val testResult = s3Client.testConnection(credentials)
+            if (testResult.status != B2ConnectionStatus.CONNECTED) {
+                _uiState.update {
+                    it.copy(
+                        isTestingB2Connection = false,
+                        b2ConnectionTestResult = testResult,
+                        snackbarMessage = testResult.message
+                    )
+                }
+                return@launch
+            }
+
+            credentialsStore.save(credentials)
+                .onSuccess {
+                    _uiState.update {
+                        it.copy(
+                            isTestingB2Connection = false,
+                            b2Credentials = credentials,
+                            b2BucketName = credentials.normalizedBucket,
+                            isB2Connected = true,
+                            b2ConnectionTestResult = testResult,
+                            snackbarMessage = "Cloud account saved (encrypted with Android Keystore)"
+                        )
+                    }
+                    refreshBucketFromB2(credentials, showFeedback = true)
+                }
+                .onFailure { err ->
+                    _uiState.update {
+                        it.copy(
+                            isTestingB2Connection = false,
+                            snackbarMessage = err.message ?: "Failed to encrypt and save credentials"
+                        )
+                    }
+                }
+        }
     }
+
+    fun clearB2Credentials() {
+        credentialsStore.clear()
+        latestB2Objects = null
+        _uiState.update {
+            it.copy(
+                b2Credentials = null,
+                b2BucketName = "",
+                isB2Connected = false,
+                b2ConnectionTestResult = null,
+                items = emptyList(),
+                currentFolderId = null,
+                snackbarMessage = "Cleared saved Backblaze B2 credentials"
+            )
+        }
+    }
+
+    // --- Local Cache (200 MB Strict LRU Cap) & Legacy Internal Storage Migration ---
+
+    fun refreshCacheAndInternalFiles() {
+        viewModelScope.launch {
+            cacheManager.enforceLruCap()
+            val cacheBytes = cacheManager.getTotalCacheBytes()
+            val internalFiles = internalMigrator.scanInternalVaultFiles()
+            _uiState.update {
+                it.copy(
+                    localCacheBytes = cacheBytes,
+                    internalVaultFilesCount = internalFiles.size,
+                    internalVaultTotalBytes = internalFiles.sumOf { f -> f.sizeBytes }
+                )
+            }
+        }
+    }
+
+    fun clearLocalCache() {
+        viewModelScope.launch {
+            val freed = cacheManager.clearAllCaches()
+            val remaining = cacheManager.getTotalCacheBytes()
+            _uiState.update {
+                it.copy(
+                    localCacheBytes = remaining,
+                    snackbarMessage = if (freed > 0L) {
+                        "Cleared ${com.example.model.VaultFormatters.formatSize(freed)} of cached previews & media"
+                    } else {
+                        "Cache is already empty"
+                    }
+                )
+            }
+        }
+    }
+
+    fun migrateInternalFilesToCloud() {
+        val creds = _uiState.value.b2Credentials
+        if (creds == null) {
+            showMessage("Set up your Backblaze B2 Cloud account in Settings first.")
+            return
+        }
+        if (migrationJob?.isActive == true) return
+
+        migrationJob = viewModelScope.launch {
+            val summary = internalMigrator.migrateAllToCloud(
+                credentials = creds,
+                s3Client = s3Client,
+                onProgress = { progress ->
+                    _uiState.update { it.copy(migrationProgress = progress) }
+                }
+            )
+            refreshCacheAndInternalFiles()
+            refreshBucketFromB2(creds, showFeedback = false)
+            summary.lastSummary?.let { showMessage(it) }
+        }
+    }
+
+    // --- Navigation & Refresh ---
 
     fun triggerRefresh() {
         viewModelScope.launch {
-            verifyB2ServerConnection(showFeedback = false)
-            scheduleRemoteThumbnailRefresh(_uiState.value.items)
-            _uiState.update { it.copy(snackbarMessage = "Vault synced with Firestore") }
+            refreshCacheAndInternalFiles()
+            val creds = _uiState.value.b2Credentials
+            if (creds != null) {
+                refreshBucketFromB2(creds, showFeedback = true)
+            } else {
+                showMessage("Configure your Backblaze B2 Cloud account in Settings to sync files")
+            }
         }
     }
 
     fun selectTab(tab: MainTab) {
+        if (tab == MainTab.SETTINGS) {
+            refreshCacheAndInternalFiles()
+        }
         _uiState.update {
             it.copy(
                 screen = AppScreen.Main(tab),
@@ -434,7 +718,11 @@ class SkyVaultViewModel(
     }
 
     fun navigateBackFromSecondary() {
-        _uiState.update { it.copy(screen = AppScreen.Main(it.previousTab)) }
+        val prev = _uiState.value.previousTab
+        if (prev == MainTab.SETTINGS) {
+            refreshCacheAndInternalFiles()
+        }
+        _uiState.update { it.copy(screen = AppScreen.Main(prev)) }
     }
 
     fun openPreview(item: VaultItem, contextList: List<VaultItem>) {
@@ -456,45 +744,51 @@ class SkyVaultViewModel(
     }
 
     /**
-     * Resolves a direct streaming URL (short-lived B2 presigned GET URL or local device URI)
-     * for live photo, video, and audio previews.
+     * Generates a temporary presigned Backblaze B2 GET URL valid for 6 hours (21,600 seconds)
+     * so videos, audio, and photos stream directly from B2 in SkyVault's player AND in "Open with"
+     * (e.g., VLC) without downloading the full file first.
      */
     suspend fun resolvePreviewUrl(item: VaultItem): Result<String> {
-        if (!item.b2ObjectKey.isNullOrBlank() && b2Repo.isServerConfigured()) {
-            val signed = b2Repo.getSignedPreviewUrl(fileId = item.id, thumbnail = false)
-            if (signed.isSuccess) {
-                return Result.success(signed.getOrThrow().url)
+        val creds = _uiState.value.b2Credentials
+        val key = item.b2ObjectKey
+        if (creds != null && !key.isNullOrBlank()) {
+            return runCatching {
+                s3Client.presignGetUrl(
+                    credentials = creds,
+                    objectKey = key,
+                    expiresSeconds = DirectB2S3Client.DEFAULT_STREAM_EXPIRY_SECONDS,
+                    mimeType = item.mimeType
+                )
             }
-            if (!item.localUri.isNullOrBlank()) {
-                return Result.success(item.localUri)
-            }
-            return Result.failure(signed.exceptionOrNull() ?: IllegalStateException("Unable to load preview URL"))
         }
         if (!item.localUri.isNullOrBlank()) {
             return Result.success(item.localUri)
         }
         return Result.failure(
-            IllegalStateException(
-                if (b2Repo.isServerConfigured()) {
-                    "This file has no uploaded B2 object yet."
-                } else {
-                    "Configure your B2 Signing Server URL in Settings to stream cloud previews."
-                }
-            )
+            IllegalStateException("Configure your Backblaze B2 Cloud account in Settings to stream files.")
         )
     }
 
     /**
-     * Downloads a PDF or text file from B2 into app cache so Android's native PdfRenderer can render it.
+     * Downloads a PDF or plain-text file from B2 into SkyVault's 200 MB LRU preview cache
+     * so Android's native PdfRenderer can display it cleanly.
      */
     suspend fun resolvePreviewCacheFile(item: VaultItem): Result<File> {
-        if (!item.b2ObjectKey.isNullOrBlank() && b2Repo.isServerConfigured()) {
-            return b2Repo.downloadPreviewToCache(fileId = item.id, fileName = item.name)
-        }
-        return Result.failure(
-            IllegalStateException("Connect your Backblaze B2 signing server in Settings to fetch cloud documents.")
+        val creds = _uiState.value.b2Credentials
+            ?: return Result.failure(IllegalStateException("Configure your Backblaze B2 Cloud account in Settings."))
+        val key = item.b2ObjectKey
+            ?: return Result.failure(IllegalStateException("Missing Backblaze B2 object key for ${item.name}"))
+        val result = s3Client.downloadToPreviewCache(
+            credentials = creds,
+            objectKey = key,
+            cacheId = item.id,
+            fileName = item.name
         )
+        refreshCacheAndInternalFiles()
+        return result
     }
+
+    // --- Explorer Navigation, Search, Selection ---
 
     fun enterFolder(folderId: String?) {
         _uiState.update {
@@ -555,11 +849,33 @@ class SkyVaultViewModel(
         _uiState.update { it.copy(selectedIds = emptySet()) }
     }
 
+    // --- Metadata & B2 Bucket Operations ---
+
+    private suspend fun ensureFirestoreDocForItem(item: VaultItem): String {
+        val existsInFs = latestFirestoreItems.any { it.id == item.id }
+        if (existsInFs) return item.id
+        val created = firestoreRepo.createFileRecord(
+            userId = currentUserId,
+            fileId = item.id,
+            name = item.name,
+            fileType = item.type,
+            parentFolderId = item.parentFolderId,
+            sizeBytes = item.sizeBytes,
+            mimeType = item.mimeType,
+            b2ObjectKey = item.b2ObjectKey,
+            b2ThumbnailKey = item.b2ThumbnailKey,
+            durationLabel = item.durationLabel,
+            pageCount = item.pageCount
+        )
+        return created.getOrDefault(item.id)
+    }
+
     fun toggleFavourite(itemId: String) {
         val target = _uiState.value.items.find { it.id == itemId } ?: return
         val nextFav = !target.isFavourite
         viewModelScope.launch {
-            firestoreRepo.setFavourite(currentUserId, itemId, nextFav)
+            val docId = ensureFirestoreDocForItem(target)
+            firestoreRepo.setFavourite(currentUserId, docId, nextFav)
                 .onSuccess {
                     showMessage(if (nextFav) "Added to Favourites" else "Removed from Favourites")
                 }
@@ -570,16 +886,25 @@ class SkyVaultViewModel(
     fun starSelected() {
         val ids = _uiState.value.selectedIds
         if (ids.isEmpty()) return
+        val itemsToStar = _uiState.value.items.filter { it.id in ids }
         clearSelection()
         viewModelScope.launch {
-            ids.forEach { id -> firestoreRepo.setFavourite(currentUserId, id, true) }
+            itemsToStar.forEach { item ->
+                val docId = ensureFirestoreDocForItem(item)
+                firestoreRepo.setFavourite(currentUserId, docId, true)
+            }
             showMessage("Starred ${ids.size} item${if (ids.size > 1) "s" else ""}")
         }
     }
 
     fun createFolder(name: String) {
-        val clean = name.trim()
+        val clean = name.trim().replace("/", "_")
         if (clean.isEmpty()) return
+        val creds = _uiState.value.b2Credentials
+        if (creds == null) {
+            showMessage("Configure your Backblaze B2 Cloud account in Settings first.")
+            return
+        }
         val parent = _uiState.value.currentFolderId
         val duplicate = _uiState.value.activeItems.any {
             it.isFolder && it.parentFolderId == parent && it.name.equals(clean, ignoreCase = true)
@@ -588,62 +913,126 @@ class SkyVaultViewModel(
             showMessage("A folder named \"$clean\" already exists here")
             return
         }
+        val prefix = _uiState.value.folderPrefixFor(parent)
+        val folderKey = if (prefix.isEmpty()) "$clean/" else "$prefix/$clean/"
         viewModelScope.launch {
-            firestoreRepo.createFileRecord(
-                userId = currentUserId,
-                name = clean,
-                fileType = VaultFileType.FOLDER,
-                parentFolderId = parent,
-                sizeBytes = 0L,
-                mimeType = "inode/directory"
-            ).onSuccess {
-                showMessage("Created folder \"$clean\"")
-            }.onFailure {
-                showMessage(it.message ?: "Failed to create folder")
-            }
+            s3Client.createFolderMarker(creds, folderKey)
+                .onSuccess {
+                    firestoreRepo.createFileRecord(
+                        userId = currentUserId,
+                        fileId = deterministicFolderId(folderKey.trimEnd('/')),
+                        name = clean,
+                        fileType = VaultFileType.FOLDER,
+                        parentFolderId = parent,
+                        sizeBytes = 0L,
+                        mimeType = "inode/directory",
+                        b2ObjectKey = folderKey
+                    )
+                    refreshBucketFromB2(creds, showFeedback = false)
+                    showMessage("Created folder \"$clean\" in B2")
+                }
+                .onFailure { err ->
+                    showMessage(err.message ?: "Failed to create folder in B2")
+                }
         }
     }
 
     fun renameItem(itemId: String, newName: String) {
-        val clean = newName.trim()
+        val clean = newName.trim().replace("/", "_")
         if (clean.isEmpty()) return
+        val creds = _uiState.value.b2Credentials ?: run {
+            showMessage("Configure your Backblaze B2 Cloud account in Settings first.")
+            return
+        }
+        val target = _uiState.value.items.find { it.id == itemId } ?: return
+        val oldKey = target.b2ObjectKey ?: return
+
         viewModelScope.launch {
-            firestoreRepo.renameItem(currentUserId, itemId, clean)
-                .onSuccess { showMessage("Renamed to \"$clean\"") }
-                .onFailure { showMessage(it.message ?: "Rename failed") }
+            if (target.isFolder) {
+                val oldPrefix = oldKey.trimEnd('/') + "/"
+                val parentPrefix = oldPrefix.trimEnd('/').substringBeforeLast('/', "")
+                val newPrefix = if (parentPrefix.isEmpty()) "$clean/" else "$parentPrefix/$clean/"
+                val descendants = latestB2Objects.orEmpty().filter { it.key == oldPrefix || it.key.startsWith(oldPrefix) }
+                for (entry in descendants) {
+                    val renamedKey = newPrefix + entry.key.removePrefix(oldPrefix)
+                    val res = s3Client.copyAndDeleteObject(creds, entry.key, renamedKey, if (entry.key.endsWith("/")) null else entry.sizeBytes)
+                    if (res.isFailure) {
+                        showMessage(res.exceptionOrNull()?.message ?: "Folder rename failed")
+                        return@launch
+                    }
+                }
+                refreshBucketFromB2(creds, showFeedback = false)
+                showMessage("Renamed folder to \"$clean\"")
+            } else {
+                val parentPrefix = oldKey.substringBeforeLast('/', "")
+                val newKey = if (parentPrefix.isEmpty()) clean else "$parentPrefix/$clean"
+                s3Client.copyAndDeleteObject(creds, oldKey, newKey, target.sizeBytes)
+                    .onSuccess {
+                        if (latestFirestoreItems.any { it.id == target.id }) {
+                            firestoreRepo.deletePermanently(currentUserId, listOf(target.id))
+                        }
+                        refreshBucketFromB2(creds, showFeedback = false)
+                        showMessage("Renamed to \"$clean\"")
+                    }
+                    .onFailure { err ->
+                        showMessage(err.message ?: "Rename failed")
+                    }
+            }
         }
     }
 
     fun moveItems(itemIds: Set<String>, targetFolderId: String?) {
         if (itemIds.isEmpty()) return
-        // Prevent moving a folder into itself or any of its descendants
+        val creds = _uiState.value.b2Credentials ?: run {
+            showMessage("Configure your Backblaze B2 Cloud account in Settings first.")
+            return
+        }
         val blockedTargets = _uiState.value.collectDescendantIds(itemIds, includeTrashed = false)
         if (targetFolderId != null && targetFolderId in blockedTargets) {
             showMessage("Cannot move a folder into itself or a subfolder")
             return
         }
+        val destPrefix = _uiState.value.folderPrefixFor(targetFolderId)
+        val itemsToMove = _uiState.value.items.filter { it.id in itemIds }
         clearSelection()
+
         viewModelScope.launch {
-            firestoreRepo.moveItems(currentUserId, itemIds, targetFolderId)
-                .onSuccess {
-                    val destLabel = _uiState.value.folderPathLabel(targetFolderId)
-                    showMessage("Moved ${itemIds.size} item${if (itemIds.size > 1) "s" else ""} to $destLabel")
+            var movedCount = 0
+            for (item in itemsToMove) {
+                val oldKey = item.b2ObjectKey ?: continue
+                if (item.isFolder) {
+                    val oldPrefix = oldKey.trimEnd('/') + "/"
+                    val newBasePrefix = if (destPrefix.isEmpty()) "${item.name}/" else "$destPrefix/${item.name}/"
+                    val descendants = latestB2Objects.orEmpty().filter { it.key == oldPrefix || it.key.startsWith(oldPrefix) }
+                    for (entry in descendants) {
+                        val newKey = newBasePrefix + entry.key.removePrefix(oldPrefix)
+                        s3Client.copyAndDeleteObject(creds, entry.key, newKey, if (entry.key.endsWith("/")) null else entry.sizeBytes)
+                    }
+                    movedCount++
+                } else {
+                    val newKey = if (destPrefix.isEmpty()) item.name else "$destPrefix/${item.name}"
+                    val res = s3Client.copyAndDeleteObject(creds, oldKey, newKey, item.sizeBytes)
+                    if (res.isSuccess) movedCount++
                 }
-                .onFailure { showMessage(it.message ?: "Move failed") }
+            }
+            refreshBucketFromB2(creds, showFeedback = false)
+            val destLabel = _uiState.value.folderPathLabel(targetFolderId)
+            showMessage("Moved $movedCount item${if (movedCount == 1) "" else "s"} to $destLabel")
         }
     }
 
     fun moveToTrash(itemIds: Set<String>) {
         if (itemIds.isEmpty()) return
-        // Recursively include all children inside any selected folders
         val allToTrash = _uiState.value.collectDescendantIds(itemIds, includeTrashed = false)
+        val itemsToTrash = _uiState.value.items.filter { it.id in allToTrash }
         val currentlyInsideTrashed = _uiState.value.currentFolderId in allToTrash
         clearSelection()
         if (currentlyInsideTrashed) {
             _uiState.update { it.copy(currentFolderId = null) }
         }
         viewModelScope.launch {
-            firestoreRepo.moveToTrash(currentUserId, allToTrash)
+            val docIds = itemsToTrash.map { ensureFirestoreDocForItem(it) }.toSet()
+            firestoreRepo.moveToTrash(currentUserId, docIds)
                 .onSuccess {
                     val extra = allToTrash.size - itemIds.size
                     val msg = if (extra > 0) {
@@ -673,73 +1062,91 @@ class SkyVaultViewModel(
                 userId = currentUserId,
                 fileIds = toRestore,
                 resetToRootId = if (parentIsStillTrashed) itemId else null
-            )
-                .onSuccess {
-                    val msg = when {
-                        toRestore.size > 1 -> "Restored folder and ${toRestore.size - 1} item(s)"
-                        parentIsStillTrashed -> "Restored to Vault Root (original folder is in Trash)"
-                        else -> "Item restored from Trash"
-                    }
-                    showMessage(msg)
-                }
-                .onFailure { showMessage(it.message ?: "Restore failed") }
+            ).onSuccess {
+                showMessage(if (toRestore.size > 1) "Restored folder and ${toRestore.size - 1} item(s)" else "Item restored from Trash")
+            }.onFailure { showMessage(it.message ?: "Restore failed") }
         }
     }
 
     fun deletePermanently(itemId: String) {
+        val creds = _uiState.value.b2Credentials
         val state = _uiState.value
         val idsToPurge = state.collectDescendantIds(setOf(itemId), includeTrashed = true).toList()
         val docsToPurge = state.items.filter { it.id in idsToPurge }
+
         viewModelScope.launch {
-            val keys = docsToPurge.flatMap { listOfNotNull(it.b2ObjectKey, it.b2ThumbnailKey) }
-            if (keys.isNotEmpty() && b2Repo.isServerConfigured()) {
-                val b2Res = b2Repo.permanentDeleteFromB2(keys)
-                if (b2Res.isFailure) {
-                    showMessage(b2Res.exceptionOrNull()?.message ?: "Failed to purge B2 versions")
-                    return@launch
+            if (creds != null) {
+                val keys = docsToPurge.flatMap { listOfNotNull(it.b2ObjectKey, it.b2ThumbnailKey) }.distinct()
+                for (key in keys) {
+                    val res = s3Client.deleteObjectAllVersions(creds, key)
+                    if (res.isFailure) {
+                        showMessage(res.exceptionOrNull()?.message ?: "Failed to delete \"$key\" from B2")
+                        return@launch
+                    }
                 }
             }
-            docsToPurge.mapNotNull { it.shareLink?.token }.forEach { token ->
-                b2Repo.revokeShareToken(token)
+            val fsIds = idsToPurge.filter { id -> latestFirestoreItems.any { it.id == id } }
+            if (fsIds.isNotEmpty()) {
+                firestoreRepo.deletePermanently(currentUserId, fsIds)
             }
-            firestoreRepo.deletePermanently(currentUserId, idsToPurge)
-                .onSuccess { showMessage("Permanently deleted ${idsToPurge.size} item(s) & all B2 versions") }
-                .onFailure { showMessage(it.message ?: "Permanent delete failed") }
+            if (creds != null) {
+                refreshBucketFromB2(creds, showFeedback = false)
+            }
+            showMessage("Permanently deleted ${idsToPurge.size} item(s) & all B2 versions")
         }
     }
 
     fun emptyTrash() {
         val trashed = _uiState.value.trashedItems
         if (trashed.isEmpty()) return
+        val creds = _uiState.value.b2Credentials
         viewModelScope.launch {
-            val keys = trashed.flatMap { listOfNotNull(it.b2ObjectKey, it.b2ThumbnailKey) }
-            if (keys.isNotEmpty() && b2Repo.isServerConfigured()) {
-                val b2Res = b2Repo.permanentDeleteFromB2(keys)
-                if (b2Res.isFailure) {
-                    showMessage(b2Res.exceptionOrNull()?.message ?: "Failed to purge B2 versions")
-                    return@launch
+            if (creds != null) {
+                val keys = trashed.flatMap { listOfNotNull(it.b2ObjectKey, it.b2ThumbnailKey) }.distinct()
+                for (key in keys) {
+                    val res = s3Client.deleteObjectAllVersions(creds, key)
+                    if (res.isFailure) {
+                        showMessage(res.exceptionOrNull()?.message ?: "Failed to purge B2 object versions")
+                        return@launch
+                    }
                 }
             }
-            trashed.mapNotNull { it.shareLink?.token }.forEach { token ->
-                b2Repo.revokeShareToken(token)
+            val fsIds = trashed.map { it.id }.filter { id -> latestFirestoreItems.any { it.id == id } }
+            if (fsIds.isNotEmpty()) {
+                firestoreRepo.deletePermanently(currentUserId, fsIds)
             }
-            firestoreRepo.deletePermanently(currentUserId, trashed.map { it.id })
-                .onSuccess { showMessage("Emptied ${trashed.size} item(s) permanently") }
-                .onFailure { showMessage(it.message ?: "Failed to empty Trash") }
+            if (creds != null) {
+                refreshBucketFromB2(creds, showFeedback = false)
+            }
+            showMessage("Emptied ${trashed.size} item(s) permanently from Backblaze B2")
         }
     }
 
     fun createOrUpdateShareLink(itemId: String, expiryOption: ShareExpiryOption) {
-        val existing = _uiState.value.items.find { it.id == itemId }
-        val previousToken = existing?.shareLink?.token
-        val token = previousToken?.takeIf { it.length >= 16 } ?: generateSecureShareToken()
-        val base = b2Repo.getServerBaseUrl().ifBlank { "https://skyvault.app" }
-        val url = "$base/s/$token"
+        val creds = _uiState.value.b2Credentials
+        val existing = _uiState.value.items.find { it.id == itemId } ?: return
+        val key = existing.b2ObjectKey
+        if (creds == null || key.isNullOrBlank()) {
+            showMessage("Configure your Backblaze B2 Cloud account in Settings to create share links.")
+            return
+        }
+        val expirySeconds = when (expiryOption) {
+            ShareExpiryOption.HOURS_24 -> 86_400L
+            ShareExpiryOption.DAYS_7, ShareExpiryOption.DAYS_30, ShareExpiryOption.NEVER -> 604_800L // S3 SigV4 max 7 days
+        }
+        val token = existing.shareLink?.token?.takeIf { it.length >= 16 } ?: generateSecureShareToken()
+        val signedUrl = s3Client.presignGetUrl(
+            credentials = creds,
+            objectKey = key,
+            expiresSeconds = expirySeconds,
+            mimeType = existing.mimeType
+        )
         viewModelScope.launch {
-            firestoreRepo.updateShareLink(currentUserId, itemId, token, url, expiryOption)
+            val docId = ensureFirestoreDocForItem(existing)
+            firestoreRepo.updateShareLink(currentUserId, docId, token, signedUrl, expiryOption)
                 .onSuccess {
-                    b2Repo.registerShareToken(fileId = itemId, token = token, previousToken = previousToken)
-                    showMessage("Share link ready (${expiryOption.label})")
+                    val label = if (expiryOption == ShareExpiryOption.HOURS_24) "24 hours" else "7 days (SigV4 max)"
+                    showMessage("Presigned B2 share link ready ($label)")
                 }
                 .onFailure { showMessage(it.message ?: "Failed to create share link") }
         }
@@ -754,58 +1161,49 @@ class SkyVaultViewModel(
     }
 
     fun revokeShareLink(itemId: String) {
-        val token = _uiState.value.items.find { it.id == itemId }?.shareLink?.token
         viewModelScope.launch {
-            if (!token.isNullOrBlank()) {
-                b2Repo.revokeShareToken(token)
-            }
             firestoreRepo.revokeShareLink(currentUserId, itemId)
                 .onSuccess { showMessage("Share link revoked") }
                 .onFailure { showMessage(it.message ?: "Failed to revoke share link") }
         }
     }
 
-    private fun generateSecureShareToken(): String {
-        val bytes = ByteArray(18)
-        secureRandom.nextBytes(bytes)
-        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
-        val sb = StringBuilder("sv_")
-        for (b in bytes) {
-            sb.append(alphabet[(b.toInt() and 0xFF) % alphabet.length])
-        }
-        return sb.toString()
-    }
+    // --- Direct Backblaze B2 Streaming Uploads (Zero Internal Storage Copy + HEAD Verify) ---
 
     fun setUploadSheetVisible(visible: Boolean) {
         _uiState.update { it.copy(isUploadSheetVisible = visible) }
     }
 
-    /**
-     * Enqueues a real user-picked file for direct Backblaze B2 upload (presigned single-part or
-     * resumable multipart) + thumbnail generation + Firestore metadata persistence.
-     */
     fun enqueuePickedFile(fileName: String, mimeType: String, sizeBytes: Long, localUri: String?) {
-        val safeSize = sizeBytes.coerceAtLeast(1L)
+        val creds = _uiState.value.b2Credentials
+        if (creds == null) {
+            showMessage("Configure your Backblaze B2 Cloud account in Settings before uploading.")
+            return
+        }
+        val safeSize = sizeBytes.coerceAtLeast(0L)
         val summary = _uiState.value.storageSummary
         if (summary.usedBytes + safeSize > summary.limitBytes) {
             showMessage("Upload blocked: 1000 GB vault quota exceeded")
             return
         }
 
-        val type = when {
-            mimeType.startsWith("image/") -> VaultFileType.PHOTO
-            mimeType.startsWith("video/") -> VaultFileType.VIDEO
-            mimeType.startsWith("audio/") -> VaultFileType.AUDIO
-            mimeType == "application/zip" || fileName.endsWith(".zip", ignoreCase = true) -> VaultFileType.ARCHIVE
-            else -> VaultFileType.DOCUMENT
-        }
-        val isMultipart = safeSize > B2TransferRepository.MAX_SINGLE_PART_BYTES
-        val parts = if (isMultipart) ((safeSize + 8_388_607L) / 8_388_608L).toInt().coerceAtLeast(2) else 1
+        val type = inferVaultFileType(fileName, mimeType)
+        val isMultipart = safeSize > DirectB2S3Client.MULTIPART_THRESHOLD_BYTES
+        val parts = if (isMultipart) {
+            ((safeSize + DirectB2S3Client.MULTIPART_PART_SIZE_BYTES - 1L) / DirectB2S3Client.MULTIPART_PART_SIZE_BYTES)
+                .toInt()
+                .coerceAtLeast(2)
+        } else 1
+
+        val currentPrefix = _uiState.value.folderPrefixFor(_uiState.value.currentFolderId)
+        val cleanName = fileName.replace("/", "_").ifBlank { "upload_${System.currentTimeMillis()}" }
+        val objectKey = if (currentPrefix.isEmpty()) cleanName else "$currentPrefix/$cleanName"
 
         val txId = "tx_${System.currentTimeMillis()}_${localTxCounter++}"
+        transferObjectKeys[txId] = objectKey
         val tx = UploadTransfer(
             id = txId,
-            fileName = fileName,
+            fileName = cleanName,
             fileType = type,
             totalBytes = safeSize,
             uploadedBytes = 0L,
@@ -857,9 +1255,13 @@ class SkyVaultViewModel(
     fun cancelTransfer(transferId: String) {
         transferJobs[transferId]?.cancel()
         transferJobs.remove(transferId)
-        val session = multipartSessions.remove(transferId)
-        if (session != null) {
-            viewModelScope.launch { b2Repo.abortMultipart(session) }
+        val tx = _uiState.value.transfers.find { it.id == transferId }
+        val objectKey = transferObjectKeys.remove(transferId)
+        val creds = _uiState.value.b2Credentials
+        if (creds != null && tx?.localUri != null && objectKey != null) {
+            viewModelScope.launch {
+                s3Client.abortResumableUpload(creds, tx.localUri, objectKey, tx.totalBytes)
+            }
         }
         _uiState.update { state ->
             state.copy(transfers = state.transfers.filterNot { it.id == transferId })
@@ -870,129 +1272,122 @@ class SkyVaultViewModel(
         transferJobs[transferId]?.cancel()
         transferJobs[transferId] = viewModelScope.launch {
             val tx = _uiState.value.transfers.find { it.id == transferId } ?: return@launch
+            val creds = _uiState.value.b2Credentials
+                ?: run {
+                    markTransferFailed(transferId, "Backblaze B2 Cloud account is not configured.")
+                    return@launch
+                }
             val parsedUri = tx.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                ?: run {
+                    markTransferFailed(transferId, "Selected file URI is no longer readable.")
+                    return@launch
+                }
+            val objectKey = transferObjectKeys[transferId] ?: tx.fileName
 
             try {
-                if (b2Repo.isServerConfigured() && parsedUri != null) {
-                    val result = b2Repo.uploadUriToB2(
-                        uri = parsedUri,
-                        fileName = tx.fileName,
-                        mimeType = tx.mimeType,
-                        totalBytes = tx.totalBytes,
-                        existingSession = multipartSessions[transferId],
-                        onSessionCreated = { session -> multipartSessions[transferId] = session },
-                        onProgress = { tick ->
-                            _uiState.update { state ->
-                                state.copy(
-                                    transfers = state.transfers.map {
-                                        if (it.id == transferId) {
-                                            it.copy(
-                                                uploadedBytes = tick.uploadedBytes,
-                                                speedBytesPerSec = tick.speedBytesPerSec,
-                                                currentPart = tick.currentPart,
-                                                totalParts = tick.totalParts
-                                            )
-                                        } else it
-                                    }
-                                )
-                            }
+                // Streams directly from ContentResolver to Backblaze B2 (zero internal copy)
+                // and runs mandatory HEAD verification (HTTP 200 + exact Content-Length)
+                val result = s3Client.uploadUriDirect(
+                    credentials = creds,
+                    uri = parsedUri,
+                    objectKey = objectKey,
+                    mimeType = tx.mimeType,
+                    declaredSizeBytes = tx.totalBytes,
+                    onProgress = { tick ->
+                        _uiState.update { state ->
+                            state.copy(
+                                transfers = state.transfers.map {
+                                    if (it.id == transferId) {
+                                        it.copy(
+                                            totalBytes = tick.totalBytes,
+                                            uploadedBytes = tick.uploadedBytes,
+                                            speedBytesPerSec = tick.speedBytesPerSec,
+                                            currentPart = tick.currentPart,
+                                            totalParts = tick.totalParts
+                                        )
+                                    } else it
+                                }
+                            )
                         }
-                    )
-
-                    if (tx.localUri != null) {
-                        localUriCache[result.fileId] = tx.localUri
                     }
+                )
 
-                    val saved = firestoreRepo.createFileRecord(
-                        userId = currentUserId,
-                        fileId = result.fileId,
-                        name = tx.fileName,
-                        fileType = tx.fileType,
-                        parentFolderId = tx.parentFolderId,
-                        sizeBytes = result.totalBytes,
-                        mimeType = tx.mimeType,
-                        b2ObjectKey = result.objectKey,
-                        b2ThumbnailKey = result.thumbnailKey,
-                        durationLabel = result.durationLabel,
-                        pageCount = result.pageCount
-                    )
-                    if (saved.isFailure) {
-                        throw saved.exceptionOrNull() ?: IllegalStateException("Failed to save file metadata to Firestore")
-                    }
-                    multipartSessions.remove(transferId)
-                } else {
-                    val localMeta = if (parsedUri != null) {
-                        b2Repo.extractLocalMetadata(parsedUri, tx.mimeType, tx.fileName)
-                    } else null
+                // Record verified metadata in Firestore
+                firestoreRepo.createFileRecord(
+                    userId = currentUserId,
+                    fileId = deterministicObjectId(result.objectKey),
+                    name = tx.fileName,
+                    fileType = tx.fileType,
+                    parentFolderId = tx.parentFolderId,
+                    sizeBytes = result.verifiedSizeBytes,
+                    mimeType = tx.mimeType,
+                    b2ObjectKey = result.objectKey,
+                    b2ThumbnailKey = result.thumbnailKey,
+                    durationLabel = result.durationLabel,
+                    pageCount = result.pageCount
+                )
 
-                    val saved = firestoreRepo.createFileRecord(
-                        userId = currentUserId,
-                        name = tx.fileName,
-                        fileType = tx.fileType,
-                        parentFolderId = tx.parentFolderId,
-                        sizeBytes = tx.totalBytes,
-                        mimeType = tx.mimeType,
-                        durationLabel = localMeta?.durationLabel,
-                        pageCount = localMeta?.pageCount
-                    )
-                    if (saved.isFailure) {
-                        throw saved.exceptionOrNull() ?: IllegalStateException("Failed to save file metadata")
-                    }
-                    val docId = saved.getOrNull()
-                    if (docId != null && tx.localUri != null) {
-                        localUriCache[docId] = tx.localUri
-                        _uiState.update { state -> state.copy(items = enrichItems(state.items)) }
-                    }
-                }
+                // Refresh live B2 bucket listing
+                refreshBucketFromB2(creds, showFeedback = false)
+                transferObjectKeys.remove(transferId)
 
+                // Mark "Uploaded" ONLY after B2 HEAD confirms HTTP 200 + exact Content-Length
                 _uiState.update { state ->
                     state.copy(
                         transfers = state.transfers.map {
                             if (it.id == transferId) {
                                 it.copy(
-                                    uploadedBytes = it.totalBytes,
+                                    totalBytes = result.verifiedSizeBytes,
+                                    uploadedBytes = result.verifiedSizeBytes,
                                     currentPart = it.totalParts,
                                     speedBytesPerSec = 0L,
                                     status = UploadStatus.COMPLETED
                                 )
                             } else it
                         },
-                        snackbarMessage = if (b2Repo.isServerConfigured()) {
-                            "Uploaded \"${tx.fileName}\" to Backblaze B2"
-                        } else {
-                            "Indexed \"${tx.fileName}\" in Firestore (set B2 Server URL in Settings for binary upload)"
-                        }
+                        snackbarMessage = "Uploaded \"${tx.fileName}\" to Backblaze B2 (HEAD verified)"
                     )
                 }
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Transfer $transferId failed", e)
-                _uiState.update { state ->
-                    state.copy(
-                        transfers = state.transfers.map {
-                            if (it.id == transferId) {
-                                it.copy(
-                                    status = UploadStatus.FAILED,
-                                    speedBytesPerSec = 0L,
-                                    errorMessage = e.message ?: "Upload failed"
-                                )
-                            } else it
-                        }
-                    )
-                }
+                Log.e(TAG, "Direct B2 upload $transferId failed", e)
+                markTransferFailed(transferId, e.message ?: "Upload to Backblaze B2 failed")
             } finally {
                 transferJobs.remove(transferId)
             }
         }
     }
 
+    private fun markTransferFailed(transferId: String, message: String) {
+        _uiState.update { state ->
+            state.copy(
+                transfers = state.transfers.map {
+                    if (it.id == transferId) {
+                        it.copy(
+                            status = UploadStatus.FAILED,
+                            speedBytesPerSec = 0L,
+                            errorMessage = message
+                        )
+                    } else it
+                }
+            )
+        }
+    }
+
     fun downloadFile(item: VaultItem) {
+        val creds = _uiState.value.b2Credentials
+        val key = item.b2ObjectKey
+        if (creds == null || key.isNullOrBlank()) {
+            showMessage("Configure your Backblaze B2 Cloud account in Settings to download files.")
+            return
+        }
         viewModelScope.launch {
-            showMessage("Requesting signed B2 download for \"${item.name}\"…")
-            b2Repo.downloadFileToDevice(
-                fileId = item.id,
-                fallbackName = item.name,
+            showMessage("Downloading \"${item.name}\" from Backblaze B2…")
+            s3Client.downloadToDevice(
+                credentials = creds,
+                objectKey = key,
+                fileName = item.name,
                 mimeType = item.mimeType
             ).onSuccess { savedName ->
                 showMessage("Saved \"$savedName\" to Downloads/SkyVault")
@@ -1001,6 +1396,8 @@ class SkyVaultViewModel(
             }
         }
     }
+
+    // --- Preferences & Helpers ---
 
     fun setThemeMode(mode: ThemeMode) {
         _uiState.update { it.copy(themeMode = mode) }
@@ -1012,9 +1409,7 @@ class SkyVaultViewModel(
 
     fun setDataSaverThumbnails(enabled: Boolean) {
         _uiState.update { it.copy(dataSaverThumbnails = enabled) }
-        if (enabled) {
-            scheduleRemoteThumbnailRefresh(_uiState.value.items)
-        }
+        reconcileAndPublishItems()
     }
 
     fun showMessage(message: String) {
@@ -1025,9 +1420,72 @@ class SkyVaultViewModel(
         _uiState.update { it.copy(snackbarMessage = null) }
     }
 
+    private fun generateSecureShareToken(): String {
+        val bytes = ByteArray(18)
+        secureRandom.nextBytes(bytes)
+        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+        val sb = StringBuilder("sv_")
+        for (b in bytes) {
+            sb.append(alphabet[(b.toInt() and 0xFF) % alphabet.length])
+        }
+        return sb.toString()
+    }
+
+    private fun deterministicFolderId(folderPath: String): String =
+        "b2dir_" + B2SigV4Signer.sha256Hex(folderPath.toByteArray(Charsets.UTF_8)).take(24)
+
+    private fun deterministicObjectId(objectKey: String): String =
+        "b2obj_" + B2SigV4Signer.sha256Hex(objectKey.toByteArray(Charsets.UTF_8)).take(24)
+
+    private fun inferMimeTypeFromName(fileName: String): String {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return when (ext) {
+            "mp4", "m4v" -> "video/mp4"
+            "mkv" -> "video/x-matroska"
+            "mov" -> "video/quicktime"
+            "webm" -> "video/webm"
+            "mp3" -> "audio/mpeg"
+            "wav" -> "audio/wav"
+            "m4a" -> "audio/mp4"
+            "flac" -> "audio/flac"
+            "ogg" -> "audio/ogg"
+            "pdf" -> "application/pdf"
+            "jpg", "jpeg" -> "image/jpeg"
+            "png" -> "image/png"
+            "webp" -> "image/webp"
+            "gif" -> "image/gif"
+            "heic" -> "image/heic"
+            "zip" -> "application/zip"
+            "txt", "md", "log" -> "text/plain"
+            "json" -> "application/json"
+            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        }
+    }
+
+    private fun inferVaultFileType(fileName: String, mimeType: String): VaultFileType {
+        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
+        return when {
+            mimeType.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "bmp") -> VaultFileType.PHOTO
+            mimeType.startsWith("video/") || ext in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp") -> VaultFileType.VIDEO
+            mimeType.startsWith("audio/") || ext in setOf("mp3", "wav", "m4a", "flac", "ogg", "aac", "opus") -> VaultFileType.AUDIO
+            mimeType == "application/zip" || ext in setOf("zip", "rar", "7z", "tar", "gz") -> VaultFileType.ARCHIVE
+            else -> VaultFileType.DOCUMENT
+        }
+    }
+
+    private fun formatRelativeDate(epochMs: Long): String {
+        val diff = (System.currentTimeMillis() - epochMs).coerceAtLeast(0L)
+        return when {
+            diff < 60_000L -> "Just now"
+            diff < 3_600_000L -> "${(diff / 60_000L).coerceAtLeast(1)} mins ago"
+            diff < 86_400_000L -> "${(diff / 3_600_000L).coerceAtLeast(1)} hrs ago"
+            else -> SimpleDateFormat("MMM d, yyyy", Locale.US).format(Date(epochMs))
+        }
+    }
+
     override fun onCleared() {
         super.onCleared()
-        thumbnailRefreshJob?.cancel()
+        migrationJob?.cancel()
         transferJobs.values.forEach { it.cancel() }
         transferJobs.clear()
     }

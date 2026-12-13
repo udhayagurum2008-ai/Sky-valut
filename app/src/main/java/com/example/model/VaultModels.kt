@@ -120,6 +120,7 @@ sealed interface AppScreen {
     data object Login : AppScreen
     data class Main(val tab: MainTab = MainTab.HOME) : AppScreen
     data object Trash : AppScreen
+    data object CloudAccount : AppScreen
     data class Preview(val fileIds: List<String>, val initialIndex: Int) : AppScreen
 }
 

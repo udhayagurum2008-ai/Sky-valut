@@ -1,5 +1,6 @@
 package com.example.ui.screens
 
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas as AndroidCanvas
 import android.graphics.Color as AndroidColor
@@ -8,6 +9,7 @@ import android.media.AudioAttributes
 import android.media.MediaPlayer
 import android.net.Uri
 import android.os.ParcelFileDescriptor
+import android.widget.Toast
 import android.widget.VideoView
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.core.LinearEasing
@@ -47,6 +49,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
+import androidx.compose.material.icons.automirrored.rounded.OpenInNew
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.Delete
@@ -61,6 +64,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.ZoomIn
 import androidx.compose.material.icons.rounded.ZoomOut
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,6 +84,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -112,6 +117,7 @@ import com.example.ui.theme.VaultCyan
 import com.example.ui.theme.VaultIndigo
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.Locale
@@ -137,10 +143,33 @@ fun PreviewScreen(
         return
     }
 
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val safeInitial = initialIndex.coerceIn(0, files.lastIndex)
     val pagerState = rememberPagerState(initialPage = safeInitial, pageCount = { files.size })
     val activeFile = files[pagerState.currentPage.coerceIn(0, files.lastIndex)]
     var isCurrentPhotoZoomed by remember { mutableStateOf(false) }
+    var confirmDeleteItem by remember { mutableStateOf<VaultItem?>(null) }
+
+    fun launchOpenWith(target: VaultItem) {
+        scope.launch {
+            resolvePreviewUrl(target)
+                .onSuccess { presignedUrl ->
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(Uri.parse(presignedUrl), target.mimeType.ifBlank { "*/*" })
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    val chooser = Intent.createChooser(viewIntent, "Open with")
+                    runCatching { context.startActivity(chooser) }
+                        .onFailure {
+                            Toast.makeText(context, "No external app found to open ${target.name}", Toast.LENGTH_SHORT).show()
+                        }
+                }
+                .onFailure { err ->
+                    Toast.makeText(context, err.message ?: "Unable to create 6-hour stream URL", Toast.LENGTH_SHORT).show()
+                }
+        }
+    }
 
     LaunchedEffect(pagerState.currentPage) {
         isCurrentPhotoZoomed = false
@@ -172,6 +201,7 @@ fun PreviewScreen(
                     item = item,
                     isCurrentPage = isCurrentPage,
                     resolvePreviewUrl = resolvePreviewUrl,
+                    onOpenWith = { launchOpenWith(item) },
                     onDownload = { onDownload(item) }
                 )
                 VaultFileType.AUDIO -> AudioPreviewPane(
@@ -282,6 +312,16 @@ fun PreviewScreen(
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    IconButton(
+                        onClick = { launchOpenWith(activeFile) },
+                        modifier = Modifier.testTag("preview_open_with_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                            contentDescription = "Open with external app",
+                            tint = VaultCyan
+                        )
+                    }
                     IconButton(onClick = { onDownload(activeFile) }) {
                         Icon(Icons.Outlined.Download, contentDescription = "Download file", tint = Color.White)
                     }
@@ -289,16 +329,40 @@ fun PreviewScreen(
                         Icon(Icons.Outlined.Link, contentDescription = "Create share link", tint = VaultCyan)
                     }
                     IconButton(
-                        onClick = {
-                            onDelete(activeFile.id)
-                            onClose()
-                        }
+                        onClick = { confirmDeleteItem = activeFile },
+                        modifier = Modifier.testTag("preview_delete_button")
                     ) {
                         Icon(Icons.Outlined.Delete, contentDescription = "Move to Trash", tint = Color(0xFFF87171))
                     }
                 }
             }
         }
+    }
+
+    confirmDeleteItem?.let { target ->
+        AlertDialog(
+            onDismissRequest = { confirmDeleteItem = null },
+            title = { Text("Move to Trash?") },
+            text = {
+                Text("\"${target.name}\" will be moved to Trash. You can restore it within 30 days or permanently delete all Backblaze B2 versions from Trash.")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        confirmDeleteItem = null
+                        onDelete(target.id)
+                        onClose()
+                    }
+                ) {
+                    Text("Move to Trash", color = Color(0xFFF87171))
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmDeleteItem = null }) {
+                    Text("Cancel")
+                }
+            }
+        )
     }
 }
 
@@ -416,6 +480,7 @@ private fun VideoPreviewPane(
     item: VaultItem,
     isCurrentPage: Boolean,
     resolvePreviewUrl: suspend (VaultItem) -> Result<String>,
+    onOpenWith: () -> Unit,
     onDownload: () -> Unit
 ) {
     var streamUrl by remember(item.id) { mutableStateOf<String?>(null) }
@@ -629,18 +694,33 @@ private fun VideoPreviewPane(
                             style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
                             color = Color(0xFFCBD5E1)
                         )
-                        IconButton(
-                            onClick = {
-                                isMuted = !isMuted
-                                val vol = if (isMuted) 0f else 1f
-                                runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            TextButton(
+                                onClick = onOpenWith,
+                                modifier = Modifier.testTag("video_open_with_button")
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    contentDescription = null,
+                                    tint = VaultCyan,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(4.dp))
+                                Text("Open with", color = VaultCyan, style = MaterialTheme.typography.labelMedium)
                             }
-                        ) {
-                            Icon(
-                                imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                                contentDescription = if (isMuted) "Unmute" else "Mute",
-                                tint = Color.White
-                            )
+                            IconButton(
+                                onClick = {
+                                    isMuted = !isMuted
+                                    val vol = if (isMuted) 0f else 1f
+                                    runCatching { mediaPlayerRef?.setVolume(vol, vol) }
+                                }
+                            ) {
+                                Icon(
+                                    imageVector = if (isMuted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                                    contentDescription = if (isMuted) "Unmute" else "Mute",
+                                    tint = Color.White
+                                )
+                            }
                         }
                     }
                 }

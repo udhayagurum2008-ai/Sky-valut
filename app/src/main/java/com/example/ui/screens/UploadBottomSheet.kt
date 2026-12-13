@@ -131,7 +131,7 @@ fun UploadBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "${VaultFormatters.formatGbNumber(storageSummary.usedBytes)} / 1000 GB used • Multipart > 16 MB",
+                        text = "${VaultFormatters.formatGbNumber(storageSummary.usedBytes)} / 1000 GB used • 10 MB resumable multipart",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.mutedText
                     )
@@ -141,13 +141,13 @@ fun UploadBottomSheet(
                 }
             }
 
-            // Live B2 Signing Server Status Banner
+            // Live Direct Backblaze B2 S3 Status Banner
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = if (isB2ServerConnected) colors.success.copy(alpha = 0.14f) else VaultCyan.copy(alpha = 0.12f),
+                color = if (isB2ServerConnected) colors.success.copy(alpha = 0.14f) else colors.warning.copy(alpha = 0.14f),
                 border = BorderStroke(
                     1.dp,
-                    if (isB2ServerConnected) colors.success.copy(alpha = 0.35f) else VaultCyan.copy(alpha = 0.35f)
+                    if (isB2ServerConnected) colors.success.copy(alpha = 0.35f) else colors.warning.copy(alpha = 0.4f)
                 )
             ) {
                 Row(
@@ -159,15 +159,15 @@ fun UploadBottomSheet(
                     Icon(
                         imageVector = if (isB2ServerConnected) Icons.Rounded.CloudDone else Icons.Rounded.Info,
                         contentDescription = null,
-                        tint = if (isB2ServerConnected) colors.success else VaultCyan,
+                        tint = if (isB2ServerConnected) colors.success else colors.warning,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = if (isB2ServerConnected) {
-                            "Backblaze B2 Direct Signed-URL Engine active"
+                            "Direct Backblaze B2 S3 streaming active • HEAD size-verified"
                         } else {
-                            "Firestore index ready • Add your deployed B2 Signing Server URL in Settings for direct binary uploads"
+                            "Set up your Backblaze B2 credentials in Settings → Cloud account before uploading"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
@@ -374,7 +374,7 @@ private fun TransferRowCard(
                         }
                         UploadStatus.PAUSED -> "Paused • ${VaultFormatters.formatSize(transfer.uploadedBytes)} of ${VaultFormatters.formatSize(transfer.totalBytes)}"
                         UploadStatus.FAILED -> transfer.errorMessage ?: "Upload failed • Tap retry"
-                        UploadStatus.COMPLETED -> "Completed • ${VaultFormatters.formatSize(transfer.totalBytes)}"
+                        UploadStatus.COMPLETED -> "Uploaded • Verified ${VaultFormatters.formatSize(transfer.totalBytes)}"
                     }
                     Text(
                         text = subtitle,
