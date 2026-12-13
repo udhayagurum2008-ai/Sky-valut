@@ -1,0 +1,6 @@
+{
+  "name": "SkyVault",
+  "description": "Private cloud storage vault with 1 TB quota, rich media previews, folder organization, and expiring share links.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

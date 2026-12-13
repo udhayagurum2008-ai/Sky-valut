@@ -1,0 +1,19 @@
+{
+  "name": "skyvault-b2-server",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SkyVault server-only Backblaze B2 presigned URL & quota verification backend",
+  "scripts": {
+    "start": "node index.mjs"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.726.0",
+    "@aws-sdk/s3-request-presigner": "^3.726.0",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "firebase-admin": "^13.0.2",
+    "helmet": "^8.0.0"
+  }
+}

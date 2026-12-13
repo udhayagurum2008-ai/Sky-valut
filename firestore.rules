@@ -1,0 +1,149 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- Hardened Primitives ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidTimestamp(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- Entity Validation Blueprints ---
+    function isValidUserProfile(data, expectedUid) {
+      return data.userId is string && data.userId == expectedUid &&
+             data.email is string && data.email.size() >= 3 && data.email.size() <= 254 &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120 &&
+             data.storageLimitBytes is int && data.storageLimitBytes > 0 && data.storageLimitBytes <= 1000000000000 &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    function isValidFileType(ft) {
+      return ft is string && ft in ['PHOTO', 'VIDEO', 'DOCUMENT', 'AUDIO', 'FOLDER', 'ARCHIVE'];
+    }
+
+    function isValidShareExpiryOption(opt) {
+      return opt is string && opt in ['HOURS_24', 'DAYS_7', 'DAYS_30', 'NEVER'];
+    }
+
+    function isValidVaultFile(data, expectedUid) {
+      return data.userId is string && data.userId == expectedUid &&
+             data.name is string && data.name.size() >= 1 && data.name.size() <= 255 &&
+             isValidFileType(data.fileType) &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 1000000000000 &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
+             data.b2VersionsCount is int && data.b2VersionsCount >= 1 && data.b2VersionsCount <= 1000 &&
+             data.favourite is bool &&
+             data.trashed is bool &&
+             data.shareEnabled is bool &&
+             data.shareViewsCount is int && data.shareViewsCount >= 0 &&
+             (!('parentFolderId' in data) || data.parentFolderId == null || (data.parentFolderId is string && data.parentFolderId.size() <= 128 && isValidId(data.parentFolderId))) &&
+             (!('b2ObjectKey' in data) || data.b2ObjectKey == null || (data.b2ObjectKey is string && data.b2ObjectKey.size() <= 512)) &&
+             (!('b2ThumbnailKey' in data) || data.b2ThumbnailKey == null || (data.b2ThumbnailKey is string && data.b2ThumbnailKey.size() <= 512)) &&
+             (!('trashedAtMs' in data) || data.trashedAtMs == null || (data.trashedAtMs is int && data.trashedAtMs >= 0)) &&
+             (!('durationLabel' in data) || data.durationLabel == null || (data.durationLabel is string && data.durationLabel.size() <= 32)) &&
+             (!('pageCount' in data) || data.pageCount == null || (data.pageCount is int && data.pageCount >= 1 && data.pageCount <= 10000)) &&
+             (!('shareToken' in data) || data.shareToken == null || (data.shareToken is string && data.shareToken.size() <= 64)) &&
+             (!('shareUrl' in data) || data.shareUrl == null || (data.shareUrl is string && data.shareUrl.size() <= 512)) &&
+             (!('shareExpiryOption' in data) || data.shareExpiryOption == null || isValidShareExpiryOption(data.shareExpiryOption)) &&
+             (!('shareExpiresAtMs' in data) || data.shareExpiresAtMs == null || (data.shareExpiresAtMs is int && data.shareExpiresAtMs >= 0)) &&
+             isValidTimestamp(data.createdAt) &&
+             isValidTimestamp(data.updatedAt);
+    }
+
+    // --- Collection: /users/{userId} ---
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+
+      allow create: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       incoming().keys().hasAll(['userId', 'email', 'displayName', 'storageLimitBytes', 'createdAt', 'updatedAt']) &&
+                       incoming().keys().hasOnly(['userId', 'email', 'displayName', 'storageLimitBytes', 'createdAt', 'updatedAt']) &&
+                       isValidUserProfile(incoming(), userId);
+
+      allow update: if isOwner(userId) &&
+                       isValidId(userId) &&
+                       isValidUserProfile(incoming(), userId) &&
+                       incoming().userId == existing().userId &&
+                       incoming().createdAt == existing().createdAt &&
+                       incoming().storageLimitBytes == existing().storageLimitBytes &&
+                       incoming().diff(existing()).affectedKeys().hasOnly(['email', 'displayName', 'updatedAt']);
+
+      allow delete: if false;
+
+      // --- Subcollection: /users/{userId}/files/{fileId} ---
+      match /files/{fileId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+        allow list: if isOwner(userId);
+
+        allow create: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(fileId) &&
+                         incoming().keys().hasAll([
+                           'userId', 'name', 'fileType', 'sizeBytes', 'mimeType',
+                           'b2VersionsCount', 'favourite', 'trashed',
+                           'shareEnabled', 'shareViewsCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         incoming().keys().hasOnly([
+                           'userId', 'name', 'fileType', 'parentFolderId', 'sizeBytes', 'mimeType',
+                           'b2ObjectKey', 'b2ThumbnailKey', 'b2VersionsCount', 'favourite',
+                           'trashed', 'trashedAtMs', 'durationLabel', 'pageCount',
+                           'shareToken', 'shareUrl', 'shareEnabled', 'shareExpiryOption',
+                           'shareExpiresAtMs', 'shareViewsCount', 'createdAt', 'updatedAt'
+                         ]) &&
+                         isValidVaultFile(incoming(), userId);
+
+        allow update: if isOwner(userId) &&
+                         isValidId(userId) &&
+                         isValidId(fileId) &&
+                         isValidVaultFile(incoming(), userId) &&
+                         incoming().userId == existing().userId &&
+                         incoming().createdAt == existing().createdAt &&
+                         incoming().fileType == existing().fileType &&
+                         (
+                           // Action: Rename or Move
+                           incoming().diff(existing()).affectedKeys().hasOnly(['name', 'parentFolderId', 'updatedAt']) ||
+                           // Action: Toggle Favourite
+                           incoming().diff(existing()).affectedKeys().hasOnly(['favourite', 'updatedAt']) ||
+                           // Action: Move to Trash / Restore from Trash
+                           incoming().diff(existing()).affectedKeys().hasOnly(['trashed', 'trashedAtMs', 'shareEnabled', 'updatedAt']) ||
+                           // Action: Manage Share Link
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'shareToken', 'shareUrl', 'shareEnabled',
+                             'shareExpiryOption', 'shareExpiresAtMs', 'updatedAt'
+                           ]) ||
+                           // Action: Attach uploaded B2 object metadata
+                           incoming().diff(existing()).affectedKeys().hasOnly([
+                             'b2ObjectKey', 'b2ThumbnailKey', 'sizeBytes', 'b2VersionsCount', 'updatedAt'
+                           ])
+                         );
+
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(fileId);
+      }
+    }
+  }
+}

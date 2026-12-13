@@ -1,0 +1,173 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Authenticated SkyVault user profile and 1000 GB quota record.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Firebase Auth UID of the owner."
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email."
+        },
+        "displayName": {
+          "type": "string",
+          "description": "User display name."
+        },
+        "storageLimitBytes": {
+          "type": "integer",
+          "description": "Vault storage quota in bytes (1000000000000 for 1000 GB)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "email",
+        "displayName",
+        "storageLimitBytes",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultFile": {
+      "title": "VaultFile",
+      "description": "Metadata for a user-owned file or folder stored in Backblaze B2 and indexed in Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase Auth UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "File or folder display name."
+        },
+        "fileType": {
+          "type": "string",
+          "enum": ["PHOTO", "VIDEO", "DOCUMENT", "AUDIO", "FOLDER", "ARCHIVE"],
+          "description": "Vault file category."
+        },
+        "parentFolderId": {
+          "type": "string",
+          "description": "Optional parent folder document ID."
+        },
+        "sizeBytes": {
+          "type": "integer",
+          "description": "File size in bytes (0 for folders)."
+        },
+        "mimeType": {
+          "type": "string",
+          "description": "MIME type string."
+        },
+        "b2ObjectKey": {
+          "type": "string",
+          "description": "Private Backblaze B2 object key."
+        },
+        "b2ThumbnailKey": {
+          "type": "string",
+          "description": "Optional small thumbnail B2 object key."
+        },
+        "b2VersionsCount": {
+          "type": "integer",
+          "description": "Number of stored B2 object versions."
+        },
+        "favourite": {
+          "type": "boolean",
+          "description": "Whether item is starred."
+        },
+        "trashed": {
+          "type": "boolean",
+          "description": "Whether item is in 30-day Trash."
+        },
+        "trashedAtMs": {
+          "type": "integer",
+          "description": "Epoch milliseconds when item was moved to Trash."
+        },
+        "durationLabel": {
+          "type": "string",
+          "description": "Optional media duration label."
+        },
+        "pageCount": {
+          "type": "integer",
+          "description": "Optional PDF page count."
+        },
+        "shareToken": {
+          "type": "string",
+          "description": "Optional public share link token."
+        },
+        "shareUrl": {
+          "type": "string",
+          "description": "Optional share URL."
+        },
+        "shareEnabled": {
+          "type": "boolean",
+          "description": "Whether share link is currently active."
+        },
+        "shareExpiryOption": {
+          "type": "string",
+          "enum": ["HOURS_24", "DAYS_7", "DAYS_30", "NEVER"],
+          "description": "Selected share expiry preset."
+        },
+        "shareExpiresAtMs": {
+          "type": "integer",
+          "description": "Optional share link expiration epoch ms."
+        },
+        "shareViewsCount": {
+          "type": "integer",
+          "description": "Number of link views."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp set via FieldValue.serverTimestamp()."
+        }
+      },
+      "required": [
+        "userId",
+        "name",
+        "fileType",
+        "sizeBytes",
+        "mimeType",
+        "b2VersionsCount",
+        "favourite",
+        "trashed",
+        "shareEnabled",
+        "shareViewsCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": {
+        "$ref": "#/entities/UserProfile"
+      },
+      "description": "Private user account profile and storage quota record."
+    },
+    "/users/{userId}/files/{fileId}": {
+      "schema": {
+        "$ref": "#/entities/VaultFile"
+      },
+      "description": "User-isolated cloud vault files and folders metadata."
+    }
+  }
+}
