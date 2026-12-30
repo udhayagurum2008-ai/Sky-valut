@@ -64,10 +64,22 @@ jobs:
         run: |
           TAG="${GITHUB_REF#refs/tags/}"
           APK_FILE="${{ steps.apk.outputs.apk_path }}"
+          cat > release-notes.md <<EOF
+          ### Direct Single APK Download
+          Tap **\`${APK_FILE}\`** below under **Assets** to download and install SkyVault directly on your Android phone.
+
+          #### What's New in ${TAG}
+          - **Zero-Knowledge Client-Side Encryption (\`SKV2\`)**: Chunked 4 MB \`AES-256-GCM\` encryption on-device before upload with PBKDF2 (210k iterations) Master Password + 24-character Recovery Key.
+          - **Zero Outside Access**: Opaque \`vault/v2/<uuid>.enc\` cloud keys, encrypted metadata manifest (\`index_v2.enc\`), public share URLs disabled, \`FLAG_SECURE\` screenshot blocking enabled by default, hardware Biometric Unlock, escalating monotonic lockout, auto-lock cache wiping, \`allowBackup="false"\`, and scoped \`FileProvider\`.
+          - **Multi-Cloud Free Pool (38 GB Safe Cap)**: Oracle Cloud (19 GB safe / 20 GB free) + Backblaze B2 (9.5 GB safe / 10 GB free) + Cloudflare R2 (9.5 GB safe / 10 GB free) with automatic headroom routing and R2/OCI/B2 S3 compatibility fixes. Works out of the box in encrypted on-device mode before connecting cloud keys.
+          - **Smart Auto-Organizer**: 100% on-device sorting into IDs & Official Docs, Bills & Receipts, Scans, Work & Study, Photos/YYYY-MM, Videos/YYYY-MM, Audio, and Archives + SHA-256 duplicate finder.
+          - **Luxury Visuals & Custom Logo**: Bespoke shield-cloud glass vault icon, Android 13+ monochrome themed icon, counter-rotating vault dial splash animation, and obsidian midnight glass + champagne gold palette.
+          EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_FILE" --clobber
+            gh release edit "$TAG" --notes-file release-notes.md
           else
             gh release create "$TAG" "$APK_FILE" \
               --title "SkyVault ${TAG} — Zero-Knowledge Multi-Cloud Vault" \
-              --notes "### Direct Single APK Download\nTap **\`${APK_FILE}\`** below to install SkyVault.\n\n#### What's New in ${TAG}\n- **Zero-Knowledge Client-Side Encryption (SKV2)**: Chunked 4 MB \`AES-256-GCM\` encryption on-device before upload with PBKDF2 (210k) Master Password + 24-character Recovery Key.\n- **Zero Outside Access**: Opaque \`vault/v2/<uuid>.enc\` cloud keys, encrypted metadata manifest (\`index_v2.enc\`), public share URLs disabled, \`FLAG_SECURE\` screenshot blocking enabled by default, hardware Biometric Unlock, auto-lock cache wiping, and \`allowBackup=false\`.\n- **Multi-Cloud Free Pool (38 GB Safe Cap)**: Oracle Cloud (19 GB safe / 20 GB free) + Backblaze B2 (9.5 GB safe / 10 GB free) + Cloudflare R2 (9.5 GB safe / 10 GB free) with automatic headroom routing and R2/OCI/B2 S3 compatibility fixes.\n- **Smart Auto-Organizer**: 100% on-device sorting into IDs & Official Docs, Bills & Receipts, Scans, Work & Study, Photos/YYYY-MM, Videos, Audio, and Archives + SHA-256 duplicate finder.\n- **Luxury Visuals & Custom Logo**: Bespoke shield-cloud glass vault icon, Android 13+ monochrome themed icon, counter-rotating vault dial splash animation, and obsidian midnight glass UI."
+              --notes-file release-notes.md
           fi
