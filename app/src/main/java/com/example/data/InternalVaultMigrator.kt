@@ -223,7 +223,9 @@ class InternalVaultMigrator(context: Context) {
 
     private fun isSystemDirectoryName(name: String): Boolean {
         val lower = name.lowercase(Locale.US)
-        return lower == "datastore" ||
+        return lower == LocalEncryptedVaultStore.DIR_NAME.lowercase(Locale.US) ||
+            lower == VaultIndexStore.META_DIR.lowercase(Locale.US) ||
+            lower == "datastore" ||
             lower == "profileinstalled" ||
             lower == "androidx.work.workdb" ||
             lower.startsWith("com.google.") ||

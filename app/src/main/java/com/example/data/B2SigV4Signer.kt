@@ -18,10 +18,12 @@ import javax.crypto.spec.SecretKeySpec
  */
 object B2SigV4Signer {
 
+    private val HEX_LOWER = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f')
+    private val HEX_UPPER = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F')
     private const val SERVICE = "s3"
     private const val ALGORITHM = "AWS4-HMAC-SHA256"
     const val UNSIGNED_PAYLOAD = "UNSIGNED-PAYLOAD"
-    val EMPTY_PAYLOAD_HASH: String = sha256Hex(ByteArray(0))
+    const val EMPTY_PAYLOAD_HASH: String = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
     /**
      * Builds and signs an OkHttp Request targeting path-style S3 URL:
@@ -280,7 +282,4 @@ object B2SigV4Signer {
         SimpleDateFormat("yyyyMMdd", Locale.US).apply {
             timeZone = TimeZone.getTimeZone("UTC")
         }
-
-    private val HEX_LOWER = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'a', 'b', 'c', 'd', 'e', 'f')
-    private val HEX_UPPER = charArrayOf('0', '1', '2', '3', '4', '5', '6', '7', '8', '9', 'A', 'B', 'C', 'D', 'E', 'F')
 }

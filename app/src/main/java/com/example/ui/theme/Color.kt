@@ -3,33 +3,35 @@ package com.example.ui.theme
 import androidx.compose.runtime.Immutable
 import androidx.compose.ui.graphics.Color
 
-// Core Brand Palette
+// Core Brand Palette — Obsidian Sapphire + Crystalline Cyan + Champagne Gold
 val VaultIndigo = Color(0xFF4F46E5)
-val VaultIndigoLight = Color(0xFF6366F1)
+val VaultIndigoLight = Color(0xFF6E77FF)
 val VaultIndigoSoft = Color(0xFFE0E7FF)
 val VaultCyan = Color(0xFF06B6D4)
 val VaultCyanLight = Color(0xFF22D3EE)
 val VaultCyanSoft = Color(0xFFCFFAFE)
+val VaultGold = Color(0xFFE5C17B)
+val VaultGoldSoft = Color(0x33E5C17B)
 
 // Surfaces & Neutrals
-val VaultDarkBg = Color(0xFF0B1020)
-val VaultDarkSurface = Color(0xFF12192E)
-val VaultDarkSurfaceElevated = Color(0xFF1A2340)
-val VaultDarkText = Color(0xFFF1F5F9)
+val VaultDarkBg = Color(0xFF050814)
+val VaultDarkSurface = Color(0xFF0C1224)
+val VaultDarkSurfaceElevated = Color(0xFF141D35)
+val VaultDarkText = Color(0xFFF3F6FC)
 val VaultDarkTextMuted = Color(0xFF94A3B8)
 
-val VaultLightBg = Color(0xFFF7F8FC)
+val VaultLightBg = Color(0xFFF5F7FC)
 val VaultLightSurface = Color(0xFFFFFFFF)
-val VaultLightSurfaceElevated = Color(0xFFEEF1FA)
-val VaultLightText = Color(0xFF0F172A)
+val VaultLightSurfaceElevated = Color(0xFFECF0FA)
+val VaultLightText = Color(0xFF0B1120)
 val VaultLightTextMuted = Color(0xFF64748B)
 
 // Semantic File Type Accents
 val TypePhotoColor = Color(0xFFF43F5E)      // Rose
 val TypeVideoColor = Color(0xFF8B5CF6)      // Violet
-val TypeDocumentColor = Color(0xFF4F46E5)   // Indigo
+val TypeDocumentColor = Color(0xFF5B6CF9)   // Sapphire
 val TypeAudioColor = Color(0xFF06B6D4)      // Cyan
-val TypeFolderColor = Color(0xFFF59E0B)     // Amber
+val TypeFolderColor = Color(0xFFE5B567)     // Champagne Gold
 val TypeArchiveColor = Color(0xFF10B981)    // Emerald
 
 // Status Colors
@@ -61,20 +63,20 @@ data class SkyVaultExtendedColors(
 )
 
 val DarkExtendedColors = SkyVaultExtendedColors(
-    glassSurface = Color(0xCC131B32),
-    glassSurfaceStrong = Color(0xEB18223F),
-    glassBorder = Color(0x24FFFFFF),
-    glassHighlight = Color(0x18FFFFFF),
-    shadowTint = Color(0x66000000),
+    glassSurface = Color(0xC70E162B),
+    glassSurfaceStrong = Color(0xEC131D38),
+    glassBorder = Color(0x26FFFFFF),
+    glassHighlight = Color(0x1CFFFFFF),
+    shadowTint = Color(0x88000000),
     mutedText = VaultDarkTextMuted,
     subtleDivider = Color(0x1AFFFFFF),
-    shimmerBase = Color(0xFF18223D),
-    shimmerHighlight = Color(0xFF28355E),
+    shimmerBase = Color(0xFF131C33),
+    shimmerHighlight = Color(0xFF233056),
     photoAccent = Color(0xFFFB7185),
     videoAccent = Color(0xFFA78BFA),
     documentAccent = Color(0xFF818CF8),
     audioAccent = Color(0xFF22D3EE),
-    folderAccent = Color(0xFFFBBF24),
+    folderAccent = VaultGold,
     archiveAccent = Color(0xFF34D399),
     success = Color(0xFF34D399),
     warning = Color(0xFFFBBF24),

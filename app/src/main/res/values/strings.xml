@@ -1,23 +1,23 @@
 <resources>
     <string name="app_name">SkyVault</string>
-    <string name="splash_tagline">Private 1 TB Cloud Vault</string>
-    <string name="login_headline">Your files, privately vaulted.</string>
-    <string name="login_subheadline">Encrypted storage with instant streaming previews, smart folders, and expiring share links.</string>
+    <string name="splash_tagline">Zero-Knowledge Encrypted Multi-Cloud Vault</string>
+    <string name="login_headline">Your files, unreadable by everyone else.</string>
+    <string name="login_subheadline">AES-256-GCM encryption on your phone before upload. Smart auto-organization across 38 GB free cloud pool.</string>
     <string name="login_google_cta">Continue with Google</string>
-    <string name="login_allowlist_badge">Invite-only access • Verified email required</string>
-    <string name="login_demo_hint">Phase 1 Preview • Tap to explore with sample vault</string>
+    <string name="login_allowlist_badge">Zero-Knowledge • Keys stay only with you</string>
+    <string name="login_demo_hint">On-device &amp; multi-cloud encrypted vault ready</string>
 
-    <string name="nav_home">Home</string>
+    <string name="nav_home">Vault</string>
     <string name="nav_files">Files</string>
     <string name="nav_upload">Upload</string>
-    <string name="nav_shared">Shared</string>
+    <string name="nav_shared">Privacy</string>
     <string name="nav_settings">Settings</string>
 
-    <string name="home_storage_title">Vault Storage</string>
-    <string name="home_storage_limit">1000 GB Limit</string>
-    <string name="home_categories_title">Categories</string>
-    <string name="home_favourites_title">Favourites</string>
-    <string name="home_recent_title">Recent Files</string>
+    <string name="home_storage_title">Encrypted Pool</string>
+    <string name="home_storage_limit">38 GB Safe Free Cap</string>
+    <string name="home_categories_title">Smart Folders</string>
+    <string name="home_favourites_title">Starred</string>
+    <string name="home_recent_title">Recent Encrypted Files</string>
     <string name="home_see_all">See all</string>
 
     <string name="cat_photos">Photos</string>
@@ -25,48 +25,48 @@
     <string name="cat_documents">Documents</string>
     <string name="cat_audio">Audio</string>
 
-    <string name="files_search_placeholder">Search files &amp; folders…</string>
+    <string name="files_search_placeholder">Search encrypted vault…</string>
     <string name="files_new_folder">New folder</string>
-    <string name="files_empty_title">This folder is clear</string>
-    <string name="files_empty_subtitle">Upload files or create a folder to keep everything neatly organized.</string>
+    <string name="files_empty_title">This folder is spotless</string>
+    <string name="files_empty_subtitle">Upload files and SkyVault will encrypt &amp; organize them neatly on-device automatically.</string>
 
-    <string name="upload_sheet_title">Upload to SkyVault</string>
+    <string name="upload_sheet_title">Encrypt &amp; Upload</string>
     <string name="upload_pick_photos">Photos &amp; Videos</string>
     <string name="upload_pick_files">Any Files</string>
-    <string name="upload_simulate_multipart">Test Multipart Upload</string>
-    <string name="upload_queue_title">Transfer Queue</string>
+    <string name="upload_simulate_multipart">Encrypting stream</string>
+    <string name="upload_queue_title">Encrypted Transfer Queue</string>
 
-    <string name="shared_title">Shared Links</string>
-    <string name="shared_subtitle">Control public access and automatic link expiration</string>
-    <string name="shared_empty_title">No active share links</string>
-    <string name="shared_empty_subtitle">Share any file from your vault to create a link with custom expiry.</string>
+    <string name="shared_title">Privacy &amp; Sharing</string>
+    <string name="shared_subtitle">No public cloud links exist. External sharing decrypts locally only with your approval.</string>
+    <string name="shared_empty_title">Vault locked down</string>
+    <string name="shared_empty_subtitle">Every file stays encrypted with opaque names so Oracle, Backblaze, and Cloudflare cannot open it.</string>
 
     <string name="trash_title">Trash</string>
-    <string name="trash_retention_banner">Items in Trash are permanently deleted after 30 days along with all B2 file versions.</string>
+    <string name="trash_retention_banner">Items stay encrypted in Trash for 30 days before permanent purge across all cloud providers.</string>
     <string name="trash_empty_action">Empty Trash</string>
     <string name="trash_empty_title">Trash is spotless</string>
-    <string name="trash_empty_subtitle">Deleted items stay here for 30 days before permanent removal.</string>
+    <string name="trash_empty_subtitle">Deleted items stay recoverable for 30 days before permanent removal.</string>
 
     <string name="settings_title">Settings</string>
     <string name="settings_appearance">Appearance</string>
     <string name="settings_accessibility">Accessibility</string>
     <string name="settings_reduce_motion">Reduce motion</string>
-    <string name="settings_reduce_motion_desc">Minimize transitions, ring animations, and slide effects</string>
-    <string name="settings_data_saver">Smart thumbnails</string>
-    <string name="settings_data_saver_desc">Load lightweight previews to save mobile data</string>
-    <string name="settings_cloud_account_title">Cloud account</string>
-    <string name="settings_cloud_account_subtitle">Backblaze B2 S3 credentials encrypted with Android Keystore</string>
-    <string name="settings_clear_cache_title">Local preview cache</string>
-    <string name="settings_clear_cache_cta">Clear cache</string>
-    <string name="settings_move_to_cloud_title">Move to cloud</string>
-    <string name="settings_move_to_cloud_cta">Move to cloud</string>
-    <string name="cloud_account_key_id">Key ID</string>
-    <string name="cloud_account_app_key">Application Key</string>
-    <string name="cloud_account_bucket">Bucket name</string>
-    <string name="cloud_account_endpoint">S3 Endpoint URL</string>
+    <string name="settings_reduce_motion_desc">Minimize transitions, ring animations, and vault dial effects</string>
+    <string name="settings_data_saver">Encrypted thumbnails</string>
+    <string name="settings_data_saver_desc">Decrypt lightweight previews on-device to save mobile data</string>
+    <string name="settings_cloud_account_title">Multi-Cloud Pool</string>
+    <string name="settings_cloud_account_subtitle">Oracle (19 GB) + Backblaze B2 (9.5 GB) + Cloudflare R2 (9.5 GB)</string>
+    <string name="settings_clear_cache_title">Decrypted temp cache</string>
+    <string name="settings_clear_cache_cta">Wipe cache now</string>
+    <string name="settings_move_to_cloud_title">Sync local vault to cloud</string>
+    <string name="settings_move_to_cloud_cta">Upload to cloud pool</string>
+    <string name="cloud_account_key_id">Access Key / Key ID</string>
+    <string name="cloud_account_app_key">Secret Key / Application Key</string>
+    <string name="cloud_account_bucket">Private Bucket Name</string>
+    <string name="cloud_account_endpoint">HTTPS S3 Endpoint URL</string>
     <string name="cloud_account_test_btn">Test connection</string>
-    <string name="cloud_account_save_btn">Save credentials</string>
-    <string name="cloud_account_clear_btn">Clear saved credentials</string>
-    <string name="preview_open_with">Open with</string>
-    <string name="settings_sign_out">Sign out</string>
+    <string name="cloud_account_save_btn">Save &amp; encrypt</string>
+    <string name="cloud_account_clear_btn">Remove provider</string>
+    <string name="preview_open_with">Decrypt &amp; Open with</string>
+    <string name="settings_sign_out">Lock Vault</string>
 </resources>

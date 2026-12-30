@@ -2,109 +2,253 @@ package com.example
 
 import android.os.Bundle
 import android.provider.Settings
-import androidx.activity.ComponentActivity
+import android.view.WindowManager
+import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.biometric.BiometricManager
+import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.togetherWith
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Block
-import androidx.compose.material3.Button
-import androidx.compose.material3.ButtonDefaults
-import androidx.compose.material3.Icon
-import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
-import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import androidx.credentials.CredentialManager
+import androidx.core.content.ContextCompat
+import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.ViewModelProvider.AndroidViewModelFactory.Companion.APPLICATION_KEY
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import com.example.auth.GoogleAuthManager
-import com.example.auth.authStateFlow
-import com.example.data.B2CredentialsStore
 import com.example.data.DirectB2S3Client
-import com.example.data.InternalVaultMigrator
+import com.example.data.LocalEncryptedVaultStore
 import com.example.data.VaultCacheManager
-import com.example.data.VaultFirestoreRepository
+import com.example.data.VaultCloudPoolStore
+import com.example.data.VaultIndexStore
 import com.example.model.AppScreen
 import com.example.model.MainTab
 import com.example.model.UserProfile
-import com.example.ui.components.GlassCard
+import com.example.security.VaultLockManager
 import com.example.ui.components.VaultAtmosphereBackground
 import com.example.ui.components.VaultBottomBar
 import com.example.ui.components.VaultNavigationRail
 import com.example.ui.screens.CloudAccountScreen
 import com.example.ui.screens.FilesScreen
 import com.example.ui.screens.HomeScreen
-import com.example.ui.screens.LoginScreen
 import com.example.ui.screens.PreviewScreen
+import com.example.ui.screens.SecurityCenterScreen
 import com.example.ui.screens.SettingsScreen
 import com.example.ui.screens.SharedScreen
+import com.example.ui.screens.SmartInsightsScreen
 import com.example.ui.screens.SplashScreen
 import com.example.ui.screens.TrashScreen
 import com.example.ui.screens.UploadBottomSheet
+import com.example.ui.screens.VaultUnlockScreen
 import com.example.ui.theme.SkyVaultTheme
 import com.example.ui.theme.ThemeMode
 import com.example.viewmodel.SkyVaultUiState
 import com.example.viewmodel.SkyVaultViewModel
-import com.google.firebase.Firebase
-import com.google.firebase.auth.FirebaseUser
-import com.google.firebase.auth.auth
-import com.google.firebase.firestore.FirebaseFirestore
 
-class MainActivity : ComponentActivity() {
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
+class VaultSetupStateViewModel : androidx.lifecycle.ViewModel() {
+    var pendingRecoveryKey by mutableStateOf<String?>(null)
+}
+
+class MainActivity : FragmentActivity() {
+
+    lateinit var lockManager: VaultLockManager
+        private set
+    lateinit var cacheManager: VaultCacheManager
+        private set
+
+    private var lockStateVersion = mutableIntStateOf(0)
+    private var suppressAutoLockUntilElapsedMs = 0L
+    private lateinit var setupStateVm: VaultSetupStateViewModel
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        lockManager = VaultLockManager(applicationContext)
+        cacheManager = VaultCacheManager(applicationContext)
+        setupStateVm = androidx.lifecycle.ViewModelProvider(this)[VaultSetupStateViewModel::class.java]
+        if (!lockManager.isUnlocked()) {
+            setupStateVm.pendingRecoveryKey = null
+        }
+        applyFlagSecure(lockManager.isFlagSecureEnabled())
+
         enableEdgeToEdge()
         setContent {
-            SkyVaultRoot()
+            SkyVaultRoot(
+                activity = this,
+                lockManager = lockManager,
+                cacheManager = cacheManager,
+                lockStateTick = lockStateVersion.intValue,
+                pendingRecoveryKey = setupStateVm.pendingRecoveryKey,
+                onSetPendingRecoveryKey = { setupStateVm.pendingRecoveryKey = it },
+                onLockStateChanged = { lockStateVersion.intValue++ },
+                onApplyFlagSecure = ::applyFlagSecure,
+                onSuppressNextAutoLock = {
+                    suppressAutoLockUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + 60_000L
+                }
+            )
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        val now = android.os.SystemClock.elapsedRealtime()
+        val suppressed = now < suppressAutoLockUntilElapsedMs
+        if (!suppressed && !isChangingConfigurations) {
+            lockManager.recordAppBackgrounded()
+        }
+        suppressAutoLockUntilElapsedMs = 0L
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (lockManager.shouldLockOnResume()) {
+            lockVaultAndWipe()
+        }
+        lockManager.clearBackgroundTimestamp()
+    }
+
+    fun applyFlagSecure(enabled: Boolean) {
+        if (enabled) {
+            window.setFlags(
+                WindowManager.LayoutParams.FLAG_SECURE,
+                WindowManager.LayoutParams.FLAG_SECURE
+            )
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+    }
+
+    fun lockVaultAndWipe() {
+        if (::setupStateVm.isInitialized) setupStateVm.pendingRecoveryKey = null
+        lockManager.lock()
+        cacheManager.wipeDecryptedTempFilesSync()
+        lockStateVersion.intValue++
+    }
+
+    fun launchBiometricUnlock(onSuccess: () -> Unit, onFailure: (String) -> Unit) {
+        val bm = BiometricManager.from(this)
+        val canAuth = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            onFailure("No strong fingerprint or face biometric enrolled on this phone.")
+            return
+        }
+        val cipher = lockManager.createBiometricDecryptCipher().getOrElse { err ->
+            onFailure(err.message ?: "Biometric key needs re-enabling after Master Password unlock.")
+            return
+        }
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    val authedCipher = result.cryptoObject?.cipher ?: run {
+                        onFailure("Biometric cipher unavailable.")
+                        return
+                    }
+                    lockManager.unlockWithAuthenticatedBiometricCipher(authedCipher)
+                        .onSuccess {
+                            lockStateVersion.intValue++
+                            onSuccess()
+                        }
+                        .onFailure { e -> onFailure(e.message ?: "Biometric unlock failed.") }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    if (errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON &&
+                        errorCode != BiometricPrompt.ERROR_USER_CANCELED
+                    ) {
+                        onFailure(errString.toString())
+                    }
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Unlock SkyVault")
+            .setSubtitle("Verify to decrypt your zero-knowledge vault")
+            .setNegativeButtonText("Use Master Password")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
+    }
+
+    fun launchBiometricEnable(onSuccess: () -> Unit, onFailure: (String) -> Unit) {
+        val bm = BiometricManager.from(this)
+        val canAuth = bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
+            onFailure("Enroll Fingerprint or strong Face Unlock in Android Settings first.")
+            return
+        }
+        val cipher = lockManager.createBiometricEncryptCipher().getOrElse { err ->
+            onFailure(err.message ?: "Unable to initialize Android Keystore biometric key.")
+            return
+        }
+        val prompt = BiometricPrompt(
+            this,
+            ContextCompat.getMainExecutor(this),
+            object : BiometricPrompt.AuthenticationCallback() {
+                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                    val authedCipher = result.cryptoObject?.cipher ?: return
+                    lockManager.persistBiometricWrappedDek(authedCipher)
+                        .onSuccess { onSuccess() }
+                        .onFailure { e -> onFailure(e.message ?: "Failed to save biometric key.") }
+                }
+
+                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                    onFailure(errString.toString())
+                }
+            }
+        )
+        val info = BiometricPrompt.PromptInfo.Builder()
+            .setTitle("Enable Biometric Unlock")
+            .setSubtitle("Protect your vault decryption key with hardware biometrics")
+            .setNegativeButtonText("Cancel")
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .build()
+        prompt.authenticate(info, BiometricPrompt.CryptoObject(cipher))
     }
 }
 
 @Composable
-fun SkyVaultRoot() {
+fun SkyVaultRoot(
+    activity: MainActivity,
+    lockManager: VaultLockManager,
+    cacheManager: VaultCacheManager,
+    lockStateTick: Int,
+    pendingRecoveryKey: String?,
+    onSetPendingRecoveryKey: (String?) -> Unit,
+    onLockStateChanged: () -> Unit,
+    onApplyFlagSecure: (Boolean) -> Unit,
+    onSuppressNextAutoLock: () -> Unit
+) {
     val context = LocalContext.current
-    val scope = rememberCoroutineScope()
-    val credentialManager = remember(context) { CredentialManager.create(context) }
-
     val systemReduceMotion = remember(context) {
         runCatching {
             Settings.Global.getFloat(
@@ -115,19 +259,11 @@ fun SkyVaultRoot() {
         }.getOrDefault(false)
     }
 
-    var splashCompleted by remember { mutableStateOf(false) }
-    val currentUser by remember { Firebase.auth.authStateFlow() }
-        .collectAsStateWithLifecycle(initialValue = Firebase.auth.currentUser)
+    var splashCompleted by remember { mutableStateOf(pendingRecoveryKey != null) }
 
-    // Attempt silent auto sign-in during splash so returning users glide straight into their vault
-    LaunchedEffect(Unit) {
-        GoogleAuthManager.attemptAutoSignIn(
-            context = context,
-            credentialManager = credentialManager,
-            scope = scope,
-            onAuthSuccess = {},
-            onUnauthenticated = {}
-        )
+    val isConfigured = remember(lockStateTick) { lockManager.isVaultConfigured() }
+    val isUnlocked = remember(lockStateTick, pendingRecoveryKey) {
+        lockManager.isUnlocked() && pendingRecoveryKey == null
     }
 
     if (!splashCompleted) {
@@ -137,65 +273,91 @@ fun SkyVaultRoot() {
         return
     }
 
-    val signedInUser = currentUser
-    if (signedInUser == null) {
-        // Unauthenticated gate: no Firestore listeners or feature ViewModels are created here
+    if (!isConfigured || !isUnlocked) {
         SkyVaultTheme(themeMode = ThemeMode.DARK, reduceMotion = systemReduceMotion) {
-            LoginScreen(onAuthSuccess = {})
-        }
-    } else {
-        // Authenticated session keyed strictly by uid so account switches tear down listeners cleanly
-        key(signedInUser.uid) {
-            AuthenticatedSkyVaultShell(
-                firebaseUser = signedInUser,
-                systemReduceMotion = systemReduceMotion,
-                onSignOut = {
-                    GoogleAuthManager.signOut(credentialManager, scope)
+            VaultUnlockScreen(
+                isVaultConfigured = isConfigured,
+                isBiometricEnabled = lockManager.isBiometricEnabled(),
+                keyFingerprint = lockManager.keyFingerprint(),
+                lockoutSecondsProvider = lockManager::getRemainingLockoutSeconds,
+                pendingRecoveryKey = pendingRecoveryKey,
+                onSetupVault = { password ->
+                    val res = withContext(Dispatchers.Default) { lockManager.setupVault(password) }
+                    res.onSuccess { recKey -> onSetPendingRecoveryKey(recKey) }
+                    res
+                },
+                onConfirmSetupDone = {
+                    onSetPendingRecoveryKey(null)
+                    onLockStateChanged()
+                },
+                onUnlockPassword = { password ->
+                    val res = withContext(Dispatchers.Default) { lockManager.unlockWithPassword(password) }
+                    if (res.isSuccess) onLockStateChanged()
+                    res
+                },
+                onUnlockRecoveryAndReset = { recKey, newPw ->
+                    val res = withContext(Dispatchers.Default) {
+                        lockManager.resetPasswordWithRecoveryKey(recKey, newPw)
+                    }
+                    if (res.isSuccess) onLockStateChanged()
+                    res
+                },
+                onTriggerBiometric = {
+                    activity.launchBiometricUnlock(
+                        onSuccess = {},
+                        onFailure = { msg -> Toast.makeText(context, msg, Toast.LENGTH_SHORT).show() }
+                    )
                 }
             )
         }
+        return
+    }
+
+    val sessionKey = lockManager.keyFingerprint() ?: "unlocked"
+    key(sessionKey) {
+        AuthenticatedSkyVaultShell(
+            activity = activity,
+            lockManager = lockManager,
+            cacheManager = cacheManager,
+            systemReduceMotion = systemReduceMotion,
+            onLockVault = { activity.lockVaultAndWipe() },
+            onApplyFlagSecure = onApplyFlagSecure,
+            onSuppressNextAutoLock = onSuppressNextAutoLock
+        )
     }
 }
 
 @Composable
 private fun AuthenticatedSkyVaultShell(
-    firebaseUser: FirebaseUser,
+    activity: MainActivity,
+    lockManager: VaultLockManager,
+    cacheManager: VaultCacheManager,
     systemReduceMotion: Boolean,
-    onSignOut: () -> Unit
+    onLockVault: () -> Unit,
+    onApplyFlagSecure: (Boolean) -> Unit,
+    onSuppressNextAutoLock: () -> Unit
 ) {
-    val uid = firebaseUser.uid
-    val initialProfile = remember(uid, firebaseUser.displayName, firebaseUser.email) {
-        val name = firebaseUser.displayName?.takeIf { it.isNotBlank() }
-            ?: firebaseUser.email?.substringBefore("@")
-            ?: "SkyVault User"
-        val email = firebaseUser.email ?: "$uid@skyvault.app"
-        val initials = name.split(" ")
-            .mapNotNull { it.firstOrNull()?.uppercaseChar() }
-            .take(2)
-            .joinToString("")
-            .ifBlank { "SV" }
-        UserProfile(displayName = name, email = email, initials = initials, isAllowlisted = true)
-    }
-
+    val context = LocalContext.current
     val viewModel: SkyVaultViewModel = viewModel(
-        key = uid,
+        key = lockManager.keyFingerprint() ?: "vault",
         factory = viewModelFactory {
             initializer {
-                val app = checkNotNull(this[APPLICATION_KEY]) {
-                    "APPLICATION_KEY missing from CreationExtras"
-                }
+                val app = checkNotNull(this[APPLICATION_KEY])
                 val appContext = app.applicationContext
-                val databaseId = app.getString(R.string.firestore_database_id)
-                val db = FirebaseFirestore.getInstance(databaseId)
-                val cacheManager = VaultCacheManager(appContext)
                 SkyVaultViewModel(
-                    firestoreRepo = VaultFirestoreRepository(db),
-                    credentialsStore = B2CredentialsStore(appContext),
+                    appContext = appContext,
+                    lockManager = lockManager,
+                    poolStore = VaultCloudPoolStore(appContext),
+                    indexStore = VaultIndexStore(appContext),
+                    localVaultStore = LocalEncryptedVaultStore(appContext),
                     s3Client = DirectB2S3Client(appContext, cacheManager),
                     cacheManager = cacheManager,
-                    internalMigrator = InternalVaultMigrator(appContext),
-                    currentUserId = uid,
-                    initialUser = initialProfile
+                    initialUser = UserProfile(
+                        displayName = "Private Vault",
+                        email = "Zero-Knowledge Keys Only",
+                        initials = "SV",
+                        isAllowlisted = true
+                    )
                 )
             }
         }
@@ -217,61 +379,6 @@ private fun AuthenticatedSkyVaultShell(
         themeMode = state.themeMode,
         reduceMotion = effectiveReduceMotion
     ) {
-        // Enforce server ALLOWED_EMAILS rejection when configured
-        val deniedMessage = state.accessDeniedMessage
-        if (deniedMessage != null) {
-            VaultAtmosphereBackground {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .padding(24.dp),
-                    contentAlignment = Alignment.Center
-                ) {
-                    GlassCard(
-                        modifier = Modifier
-                            .widthIn(max = 420.dp)
-                            .fillMaxWidth(),
-                        cornerRadius = 22.dp,
-                        accentBorder = SkyVaultTheme.colors.danger.copy(alpha = 0.55f)
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(24.dp),
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            Icon(
-                                imageVector = Icons.Rounded.Block,
-                                contentDescription = null,
-                                tint = SkyVaultTheme.colors.danger,
-                                modifier = Modifier.size(44.dp)
-                            )
-                            Text(
-                                text = "Access Restricted",
-                                style = MaterialTheme.typography.headlineSmall,
-                                color = MaterialTheme.colorScheme.onSurface
-                            )
-                            Text(
-                                text = deniedMessage,
-                                style = MaterialTheme.typography.bodyMedium,
-                                color = SkyVaultTheme.colors.mutedText,
-                                textAlign = TextAlign.Center
-                            )
-                            Spacer(modifier = Modifier.height(6.dp))
-                            Button(
-                                onClick = onSignOut,
-                                shape = RoundedCornerShape(14.dp),
-                                colors = ButtonDefaults.buttonColors(containerColor = SkyVaultTheme.colors.danger),
-                                modifier = Modifier.fillMaxWidth()
-                            ) {
-                                Text("Sign Out & Switch Account", color = Color.White)
-                            }
-                        }
-                    }
-                }
-            }
-            return@SkyVaultTheme
-        }
-
         AnimatedContent(
             targetState = state.screen,
             transitionSpec = {
@@ -281,9 +388,7 @@ private fun AuthenticatedSkyVaultShell(
             label = "authenticated_screen_transition"
         ) { targetScreen ->
             when (targetScreen) {
-                is AppScreen.Splash, is AppScreen.Login -> {
-                    // Handled by SkyVaultRoot auth gate
-                }
+                is AppScreen.Splash, is AppScreen.Login -> {}
 
                 is AppScreen.CloudAccount -> {
                     VaultAtmosphereBackground {
@@ -294,13 +399,92 @@ private fun AuthenticatedSkyVaultShell(
                         ) { innerPadding ->
                             Box(modifier = Modifier.padding(innerPadding)) {
                                 CloudAccountScreen(
-                                    initialCredentials = state.b2Credentials,
+                                    cloudAccounts = state.cloudAccounts,
+                                    poolStatuses = state.poolStatuses,
                                     connectionTestResult = state.b2ConnectionTestResult,
                                     isTestingConnection = state.isTestingB2Connection,
+                                    testingProvider = state.testingCloudProvider,
                                     onBack = viewModel::navigateBackFromSecondary,
-                                    onTestConnection = viewModel::testB2Connection,
-                                    onSaveCredentials = viewModel::saveB2Credentials,
-                                    onClearCredentials = viewModel::clearB2Credentials
+                                    onTestConnection = viewModel::testCloudConnection,
+                                    onSaveAccount = viewModel::saveCloudAccount,
+                                    onToggleProviderEnabled = viewModel::toggleCloudProviderEnabled,
+                                    onRemoveProvider = viewModel::removeCloudProvider
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is AppScreen.SecurityCenter -> {
+                    VaultAtmosphereBackground {
+                        Scaffold(
+                            containerColor = Color.Transparent,
+                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+                        ) { innerPadding ->
+                            Box(modifier = Modifier.padding(innerPadding)) {
+                                SecurityCenterScreen(
+                                    keyFingerprint = state.keyFingerprint,
+                                    isBiometricEnabled = state.isBiometricEnabled,
+                                    isFlagSecureEnabled = state.isFlagSecureEnabled,
+                                    isAutoOrganizeEnabled = state.isAutoOrganizeEnabled,
+                                    autoLockTimeout = state.autoLockTimeout,
+                                    onBack = viewModel::navigateBackFromSecondary,
+                                    onToggleBiometric = { enable ->
+                                        if (enable) {
+                                            activity.launchBiometricEnable(
+                                                onSuccess = {
+                                                    viewModel.refreshBiometricState()
+                                                    viewModel.showMessage("Biometric unlock enabled")
+                                                },
+                                                onFailure = { msg -> viewModel.showMessage(msg) }
+                                            )
+                                        } else {
+                                            lockManager.disableBiometricUnlock()
+                                            viewModel.refreshBiometricState()
+                                            viewModel.showMessage("Biometric unlock disabled")
+                                        }
+                                    },
+                                    onToggleFlagSecure = { enabled ->
+                                        viewModel.setFlagSecureEnabled(enabled, onApplyFlagSecure)
+                                        viewModel.showMessage(
+                                            if (enabled) "Screenshots & screen recording blocked"
+                                            else "Screenshot blocking turned off"
+                                        )
+                                    },
+                                    onToggleAutoOrganize = { enabled ->
+                                        viewModel.setAutoOrganizeEnabled(enabled)
+                                    },
+                                    onSelectAutoLockTimeout = viewModel::setAutoLockTimeout,
+                                    onChangePassword = { curr, next ->
+                                        val res = withContext(Dispatchers.Default) {
+                                            lockManager.changeMasterPassword(curr, next)
+                                        }
+                                        if (res.isSuccess) viewModel.showMessage("Master Password updated (zero re-upload)")
+                                        res
+                                    },
+                                    onLockNow = onLockVault
+                                )
+                            }
+                        }
+                    }
+                }
+
+                is AppScreen.SmartInsights -> {
+                    VaultAtmosphereBackground {
+                        Scaffold(
+                            containerColor = Color.Transparent,
+                            snackbarHost = { SnackbarHost(snackbarHostState) },
+                            contentWindowInsets = WindowInsets(0, 0, 0, 0)
+                        ) { innerPadding ->
+                            Box(modifier = Modifier.padding(innerPadding)) {
+                                SmartInsightsScreen(
+                                    report = state.insightReport,
+                                    unorganizedCount = state.unorganizedFilesCount,
+                                    onBack = viewModel::navigateBackFromSecondary,
+                                    onAutoOrganizeNow = viewModel::autoOrganizeVault,
+                                    onTrashDuplicates = viewModel::moveToTrash,
+                                    onOpenItem = { item -> viewModel.openPreview(item, state.activeItems) }
                                 )
                             }
                         }
@@ -335,7 +519,7 @@ private fun AuthenticatedSkyVaultShell(
                         }
                     }
                     Scaffold(
-                        containerColor = Color(0xFF060914),
+                        containerColor = Color(0xFF050814),
                         snackbarHost = { SnackbarHost(snackbarHostState) },
                         contentWindowInsets = WindowInsets(0, 0, 0, 0)
                     ) { innerPadding ->
@@ -359,7 +543,6 @@ private fun AuthenticatedSkyVaultShell(
                     VaultAtmosphereBackground {
                         BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
                             val useRail = maxWidth >= 720.dp
-
                             if (useRail) {
                                 Row(modifier = Modifier.fillMaxSize()) {
                                     VaultNavigationRail(
@@ -379,7 +562,7 @@ private fun AuthenticatedSkyVaultShell(
                                             state = state,
                                             effectiveReduceMotion = effectiveReduceMotion,
                                             viewModel = viewModel,
-                                            onSignOut = onSignOut,
+                                            onLockVault = onLockVault,
                                             modifier = Modifier
                                                 .fillMaxSize()
                                                 .statusBarsPadding()
@@ -406,7 +589,7 @@ private fun AuthenticatedSkyVaultShell(
                                         state = state,
                                         effectiveReduceMotion = effectiveReduceMotion,
                                         viewModel = viewModel,
-                                        onSignOut = onSignOut,
+                                        onLockVault = onLockVault,
                                         modifier = Modifier
                                             .fillMaxSize()
                                             .statusBarsPadding()
@@ -422,10 +605,13 @@ private fun AuthenticatedSkyVaultShell(
                                 storageSummary = state.storageSummary,
                                 isB2ServerConnected = state.isB2Connected,
                                 onDismiss = { viewModel.setUploadSheetVisible(false) },
-                                onEnqueuePickedFile = viewModel::enqueuePickedFile,
+                                onEnqueuePickedFile = { name, mime, size, uri ->
+                                    viewModel.enqueuePickedFile(name, mime, size, uri)
+                                },
                                 onPause = viewModel::pauseTransfer,
                                 onResumeOrRetry = viewModel::resumeOrRetryTransfer,
-                                onCancel = viewModel::cancelTransfer
+                                onCancel = viewModel::cancelTransfer,
+                                onBeforeSystemPicker = onSuppressNextAutoLock
                             )
                         }
                     }
@@ -441,7 +627,7 @@ private fun MainTabContent(
     state: SkyVaultUiState,
     effectiveReduceMotion: Boolean,
     viewModel: SkyVaultViewModel,
-    onSignOut: () -> Unit,
+    onLockVault: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     AnimatedContent(
@@ -462,7 +648,9 @@ private fun MainTabContent(
                 onOpenTrash = viewModel::openTrash,
                 onOpenAllFiles = { viewModel.selectTab(MainTab.FILES) },
                 onRefresh = viewModel::triggerRefresh,
-                onOpenUpload = { viewModel.setUploadSheetVisible(true) }
+                onOpenUpload = { viewModel.setUploadSheetVisible(true) },
+                onOpenSmartInsights = viewModel::openSmartInsights,
+                onOpenSecurityCenter = viewModel::openSecurityCenter
             )
 
             MainTab.FILES -> FilesScreen(
@@ -492,12 +680,16 @@ private fun MainTabContent(
             MainTab.SHARED -> SharedScreen(
                 sharedItems = state.sharedItems,
                 showThumbnails = state.dataSaverThumbnails,
+                keyFingerprint = state.keyFingerprint,
+                encryptedFileCount = state.storageSummary.encryptedCount,
+                connectedProviderCount = state.cloudAccounts.values.count { it.enabled && it.isComplete },
                 onToggleEnabled = viewModel::toggleShareLinkEnabled,
                 onChangeExpiry = viewModel::createOrUpdateShareLink,
                 onRevoke = viewModel::revokeShareLink,
-                onCopyLink = { viewModel.showMessage("Share link copied to clipboard") },
-                onPreviewItem = { item -> viewModel.openPreview(item, state.sharedItems) },
-                onGoToFiles = { viewModel.selectTab(MainTab.FILES) }
+                onCopyLink = { viewModel.showMessage(it) },
+                onPreviewItem = { item -> viewModel.openPreview(item, state.activeItems) },
+                onGoToFiles = { viewModel.selectTab(MainTab.FILES) },
+                onOpenSecurityCenter = viewModel::openSecurityCenter
             )
 
             MainTab.SETTINGS -> SettingsScreen(
@@ -508,9 +700,11 @@ private fun MainTabContent(
                 onToggleDataSaver = viewModel::setDataSaverThumbnails,
                 onOpenCloudAccount = viewModel::openCloudAccount,
                 onClearCache = viewModel::clearLocalCache,
-                onMoveInternalFilesToCloud = viewModel::migrateInternalFilesToCloud,
+                onMoveInternalFilesToCloud = viewModel::migrateLocalVaultToCloud,
                 onOpenTrash = viewModel::openTrash,
-                onSignOut = onSignOut
+                onSignOut = onLockVault,
+                onOpenSecurityCenter = viewModel::openSecurityCenter,
+                onOpenSmartInsights = viewModel::openSmartInsights
             )
         }
     }

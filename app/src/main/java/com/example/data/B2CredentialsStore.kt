@@ -18,7 +18,8 @@ data class B2Credentials(
     val keyId: String,
     val appKey: String,
     val bucketName: String,
-    val endpointUrl: String
+    val endpointUrl: String,
+    val regionOverride: String = ""
 ) {
     val normalizedEndpoint: String
         get() = endpointUrl.trim().trimEnd('/')
@@ -39,33 +40,38 @@ data class B2Credentials(
             normalizedEndpoint.isNotEmpty()
 
     /**
-     * Infers the S3 signing region from Backblaze B2's standard endpoint format
-     * (e.g., https://s3.us-west-004.backblazeb2.com -> us-west-004).
+     * Resolves the S3 signing region from explicit override or standard endpoint host formats
+     * (Backblaze B2, Cloudflare R2 'auto', Oracle Cloud OCI, and generic S3).
      */
     val region: String
         get() {
+            val explicit = regionOverride.trim().lowercase(Locale.US)
+            if (explicit.isNotEmpty()) return explicit
             val host = runCatching { URI(normalizedEndpoint).host.orEmpty().lowercase(Locale.US) }
                 .getOrDefault("")
-            val b2Regex = Regex("""^s3\.([a-z0-9-]+)\.backblazeb2\.com$""")
-            b2Regex.find(host)?.groupValues?.getOrNull(1)?.let { return it }
-            val genericS3 = Regex("""^s3[.-]([a-z0-9-]+)\.""")
-            genericS3.find(host)?.groupValues?.getOrNull(1)?.let { return it }
+            Regex("""^s3\.([a-z0-9-]+)\.backblazeb2\.com$""")
+                .find(host)?.groupValues?.getOrNull(1)?.let { return it }
+            if (host.endsWith(".r2.cloudflarestorage.com")) return "auto"
+            Regex("""\.compat\.objectstorage\.([a-z0-9-]+)\.(?:oraclecloud\.com|(?:ds\.)?oci\.customer-oci\.com)$""")
+                .find(host)?.groupValues?.getOrNull(1)?.let { return it }
+            Regex("""^s3[.-]([a-z0-9-]+)\.""")
+                .find(host)?.groupValues?.getOrNull(1)?.let { return it }
             return "us-west-004"
         }
 
     fun validate(): String? {
         if (normalizedKeyId.isEmpty()) return "Key ID is required."
-        if (normalizedAppKey.isEmpty()) return "Application Key is required."
+        if (normalizedAppKey.isEmpty()) return "Application Key / Secret Key is required."
         if (normalizedBucket.isEmpty()) return "Bucket name is required."
         if (!normalizedBucket.matches(Regex("^[a-zA-Z0-9._-]{3,63}$"))) {
-            return "Bucket name must be 3–63 letters, digits, dots, or hyphens."
+            return "Bucket name must be 3–63 letters, digits, dots, underscores, or hyphens."
         }
         if (normalizedEndpoint.isEmpty()) return "S3 Endpoint URL is required."
         val parsed = runCatching { URI(normalizedEndpoint) }.getOrNull()
             ?: return "S3 Endpoint URL is not a valid URL."
         val scheme = parsed.scheme?.lowercase(Locale.US)
         if (scheme != "https") {
-            return "S3 Endpoint URL must use https:// (e.g., https://s3.us-west-004.backblazeb2.com)."
+            return "S3 Endpoint URL must use https:// (unencrypted http:// is blocked)."
         }
         if (parsed.host.isNullOrBlank()) {
             return "S3 Endpoint URL is missing a hostname."

@@ -54,6 +54,8 @@ const s3 = new S3Client({
   region: process.env.B2_REGION || "us-west-004",
   endpoint: process.env.B2_ENDPOINT,
   forcePathStyle: true,
+  requestChecksumCalculation: "WHEN_REQUIRED",
+  responseChecksumValidation: "WHEN_REQUIRED",
   credentials: {
     accessKeyId: process.env.B2_KEY_ID || "",
     secretAccessKey: process.env.B2_APP_KEY || "",
@@ -173,9 +175,8 @@ app.post("/api/uploads/presign", requireAllowedUser, async (req, res) => {
     }
 
     const fileId = crypto.randomUUID().replace(/-/g, "");
-    const safeName = sanitizeFileName(fileName);
-    const objectKey = `users/${req.user.uid}/${fileId}/${safeName}`;
-    const contentType = typeof mimeType === "string" && mimeType.length <= 128 ? mimeType : "application/octet-stream";
+    const objectKey = `users/${req.user.uid}/vault/v2/${fileId}.enc`;
+    const contentType = "application/octet-stream";
 
     const putUrl = await getSignedUrl(
       s3,
@@ -190,13 +191,13 @@ app.post("/api/uploads/presign", requireAllowedUser, async (req, res) => {
     let thumbnailKey = null;
     let thumbnailPutUrl = null;
     if (includeThumbnail === true) {
-      thumbnailKey = `users/${req.user.uid}/${fileId}/thumb.jpg`;
+      thumbnailKey = `users/${req.user.uid}/vault/v2/${fileId}.th.enc`;
       thumbnailPutUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: process.env.B2_BUCKET,
           Key: thumbnailKey,
-          ContentType: "image/jpeg",
+          ContentType: "application/octet-stream",
         }),
         { expiresIn: UPLOAD_URL_TTL_SECONDS }
       );
@@ -235,9 +236,8 @@ app.post("/api/uploads/multipart/init", requireAllowedUser, async (req, res) => 
     }
 
     const fileId = crypto.randomUUID().replace(/-/g, "");
-    const safeName = sanitizeFileName(fileName);
-    const objectKey = `users/${req.user.uid}/${fileId}/${safeName}`;
-    const contentType = typeof mimeType === "string" && mimeType.length <= 128 ? mimeType : "application/octet-stream";
+    const objectKey = `users/${req.user.uid}/vault/v2/${fileId}.enc`;
+    const contentType = "application/octet-stream";
 
     const created = await s3.send(
       new CreateMultipartUploadCommand({
@@ -250,13 +250,13 @@ app.post("/api/uploads/multipart/init", requireAllowedUser, async (req, res) => 
     let thumbnailKey = null;
     let thumbnailPutUrl = null;
     if (includeThumbnail === true) {
-      thumbnailKey = `users/${req.user.uid}/${fileId}/thumb.jpg`;
+      thumbnailKey = `users/${req.user.uid}/vault/v2/${fileId}.th.enc`;
       thumbnailPutUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: process.env.B2_BUCKET,
           Key: thumbnailKey,
-          ContentType: "image/jpeg",
+          ContentType: "application/octet-stream",
         }),
         { expiresIn: UPLOAD_URL_TTL_SECONDS }
       );
@@ -373,9 +373,11 @@ app.post("/api/files/download-url", requireAllowedUser, async (req, res) => {
     }
 
     const safeName = sanitizeFileName(data.name || "download");
-    const responseMime = thumbnail && data.b2ThumbnailKey
-      ? "image/jpeg"
-      : (data.mimeType || "application/octet-stream");
+    const responseMime = targetKey.endsWith(".enc")
+      ? "application/octet-stream"
+      : thumbnail && data.b2ThumbnailKey
+        ? "image/jpeg"
+        : (data.mimeType || "application/octet-stream");
     const url = await getSignedUrl(
       s3,
       new GetObjectCommand({
@@ -440,12 +442,30 @@ app.post("/api/files/batch-thumbnails", requireAllowedUser, async (req, res) => 
   }
 });
 
-// Helper: remove EVERY B2 object version + delete marker for a single key
+// Helper: remove EVERY B2 object version + delete marker for a single key (or direct delete on R2)
 async function purgeB2ObjectKey(key) {
+  const isR2 = String(process.env.B2_ENDPOINT || "").includes(".r2.cloudflarestorage.com");
+  if (isR2) {
+    const res = await s3.send(
+      new DeleteObjectsCommand({
+        Bucket: process.env.B2_BUCKET,
+        Delete: { Objects: [{ Key: key }], Quiet: true },
+      })
+    );
+    if (res.Errors && res.Errors.length > 0) {
+      throw new Error(`R2 delete error for ${key}: ${res.Errors[0].Message || res.Errors[0].Code}`);
+    }
+    return 1;
+  }
   let deletedVersions = 0;
   let keyMarker;
   let versionIdMarker;
+  let pageGuard = 0;
   do {
+    pageGuard += 1;
+    if (pageGuard > 200) {
+      throw new Error(`Exceeded pagination guard while deleting versions for ${key}`);
+    }
     const listed = await s3.send(
       new ListObjectVersionsCommand({
         Bucket: process.env.B2_BUCKET,
@@ -462,12 +482,15 @@ async function purgeB2ObjectKey(key) {
       if (m.Key === key) toDelete.push({ Key: m.Key, VersionId: m.VersionId });
     }
     if (toDelete.length > 0) {
-      await s3.send(
+      const res = await s3.send(
         new DeleteObjectsCommand({
           Bucket: process.env.B2_BUCKET,
           Delete: { Objects: toDelete, Quiet: true },
         })
       );
+      if (res.Errors && res.Errors.length > 0) {
+        throw new Error(`Cloud delete error for ${key}: ${res.Errors[0].Message || res.Errors[0].Code}`);
+      }
       deletedVersions += toDelete.length;
     }
     keyMarker = listed.IsTruncated ? listed.NextKeyMarker : undefined;
@@ -530,6 +553,10 @@ app.post("/api/shares/register", requireAllowedUser, async (req, res) => {
     const fileSnap = await db.collection("users").doc(req.user.uid).collection("files").doc(fileId).get();
     if (!fileSnap.exists) {
       return res.status(404).json({ error: "File not found" });
+    }
+    const fileData = fileSnap.data() || {};
+    if (typeof fileData.b2ObjectKey === "string" && fileData.b2ObjectKey.endsWith(".enc")) {
+      return res.status(403).json({ error: "Public share links are disabled for zero-knowledge encrypted (.enc) vault files" });
     }
 
     if (typeof previousToken === "string" && previousToken !== token && /^[a-zA-Z0-9_-]{8,64}$/.test(previousToken)) {
@@ -607,6 +634,9 @@ app.get("/s/:token", async (req, res) => {
     if (!data.b2ObjectKey || !assertOwnedKey(uid, data.b2ObjectKey)) {
       return res.status(404).type("html").send("<h1>File payload not found</h1>");
     }
+    if (data.b2ObjectKey.endsWith(".enc")) {
+      return res.status(403).type("html").send("<h1>Public links are disabled for encrypted zero-knowledge vault files</h1>");
+    }
 
     // Increment view counter safely via Admin SDK
     await fileRef.update({ shareViewsCount: FieldValue.increment(1) }).catch(() => {});
@@ -646,7 +676,7 @@ app.get("/s/:token", async (req, res) => {
     <h1 style="font-size:20px;margin:0 0 8px;word-break:break-word;">${escapedName}</h1>
     <p style="font-size:13px;color:#94A3B8;margin:0 0 24px;">${sizeText} &bull; ${escapedMime}</p>
     <a href="/s/${escapedToken}?download=1" style="display:inline-block;width:100%;padding:14px 20px;border-radius:14px;background:linear-gradient(135deg,#4F46E5,#06B6D4);color:#FFFFFF;font-weight:600;text-decoration:none;box-sizing:border-box;">Download File</a>
-    <p style="font-size:11px;color:#64748B;margin:16px 0 0;">Direct download served via short-lived Backblaze B2 signed link.</p>
+    <p style="font-size:11px;color:#64748B;margin:16px 0 0;">Direct download served via short-lived cloud storage signed link.</p>
   </main>
 </body>
 </html>`);

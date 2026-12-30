@@ -384,6 +384,41 @@ fun ShimmerBox(
 }
 
 @Composable
+fun SkyVaultBrandEmblem(
+    modifier: Modifier = Modifier,
+    cornerRadius: Dp = 24.dp
+) {
+    val shape = RoundedCornerShape(cornerRadius)
+    Box(
+        modifier = modifier
+            .shadow(16.dp, shape, ambientColor = VaultIndigo, spotColor = VaultCyan)
+            .clip(shape)
+            .border(
+                BorderStroke(
+                    1.2.dp,
+                    Brush.linearGradient(
+                        listOf(
+                            Color(0x8822D3EE),
+                            Color(0x666E77FF),
+                            Color(0x66E5C17B)
+                        )
+                    )
+                ),
+                shape
+            )
+            .background(Color(0xFF050814)),
+        contentAlignment = Alignment.Center
+    ) {
+        Image(
+            painter = painterResource(id = R.drawable.ic_skyvault_logo),
+            contentDescription = "SkyVault Logo",
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize()
+        )
+    }
+}
+
+@Composable
 fun EmptyVaultState(
     title: String,
     subtitle: String,
@@ -396,19 +431,19 @@ fun EmptyVaultState(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 24.dp, vertical = 32.dp),
+            .padding(horizontal = 24.dp, vertical = 28.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center
     ) {
         Surface(
             shape = RoundedCornerShape(28.dp),
-            color = Color(0xFF0B1020),
+            color = Color(0xFF070B18),
             border = BorderStroke(1.dp, colors.glassBorder),
-            shadowElevation = 12.dp,
-            modifier = Modifier.size(164.dp)
+            shadowElevation = 14.dp,
+            modifier = Modifier.size(172.dp)
         ) {
             Image(
-                painter = painterResource(id = R.drawable.img_empty_vault_1797150866879),
+                painter = painterResource(id = R.drawable.img_empty_vault),
                 contentDescription = title,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize()

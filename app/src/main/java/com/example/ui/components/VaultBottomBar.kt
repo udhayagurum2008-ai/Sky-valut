@@ -21,13 +21,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Folder
 import androidx.compose.material.icons.outlined.Home
-import androidx.compose.material.icons.outlined.Link
 import androidx.compose.material.icons.outlined.Settings
+import androidx.compose.material.icons.outlined.Shield
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Folder
 import androidx.compose.material.icons.rounded.Home
-import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Icon
@@ -150,8 +150,8 @@ fun VaultBottomBar(
             BottomNavTabItem(
                 label = stringResource(id = R.string.nav_shared),
                 selected = selectedTab == MainTab.SHARED,
-                selectedIcon = Icons.Rounded.Link,
-                unselectedIcon = Icons.Outlined.Link,
+                selectedIcon = Icons.Rounded.Shield,
+                unselectedIcon = Icons.Outlined.Shield,
                 onClick = { onSelectTab(MainTab.SHARED) },
                 modifier = Modifier
                     .weight(1f)
@@ -193,10 +193,9 @@ fun VaultNavigationRail(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            SkyVaultLogoCanvas(
-                progress = 1f,
-                modifier = Modifier.size(36.dp),
-                strokeWidthDp = 2.6.dp
+            SkyVaultBrandEmblem(
+                modifier = Modifier.size(40.dp),
+                cornerRadius = 12.dp
             )
             Spacer(modifier = Modifier.height(6.dp))
             BadgedBox(
@@ -243,8 +242,8 @@ fun VaultNavigationRail(
             BottomNavTabItem(
                 label = stringResource(id = R.string.nav_shared),
                 selected = selectedTab == MainTab.SHARED,
-                selectedIcon = Icons.Rounded.Link,
-                unselectedIcon = Icons.Outlined.Link,
+                selectedIcon = Icons.Rounded.Shield,
+                unselectedIcon = Icons.Outlined.Shield,
                 onClick = { onSelectTab(MainTab.SHARED) }
             )
             BottomNavTabItem(

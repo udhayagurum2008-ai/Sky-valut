@@ -64,16 +64,27 @@ data class GoogleSignInError(
 object GoogleAuthManager {
 
     /**
-     * Resolves the Firebase Web Client ID (OAuth client_type: 3) auto-generated into
-     * R.string.default_web_client_id by the google-services Gradle plugin from google-services.json.
-     * Never uses the Android OAuth Client ID (client_type: 1).
+     * Resolves the Firebase Web Client ID (OAuth client_type: 3) dynamically so builds without
+     * google-services.json still compile and run cleanly in Zero-Knowledge Standalone Vault mode.
      */
+    fun isFirebaseConfigured(context: Context): Boolean = runCatching {
+        com.google.firebase.FirebaseApp.getApps(context).isNotEmpty()
+    }.getOrDefault(false)
+
     private fun resolveWebClientId(context: Context): Result<String> {
-        val id = runCatching { context.getString(R.string.default_web_client_id).trim() }.getOrNull()
+        val resId = context.resources.getIdentifier("default_web_client_id", "string", context.packageName)
+        if (resId == 0) {
+            return Result.failure(
+                IllegalStateException(
+                    "Firebase OAuth is not configured in this build. Use Zero-Knowledge Vault unlock directly."
+                )
+            )
+        }
+        val id = runCatching { context.getString(resId).trim() }.getOrNull()
         if (id.isNullOrBlank()) {
             return Result.failure(
                 IllegalStateException(
-                    "Firebase Web Client ID (default_web_client_id) is missing. Check app/google-services.json for an oauth_client with client_type: 3."
+                    "Firebase Web Client ID (default_web_client_id) is missing. Check app/google-services.json."
                 )
             )
         }
@@ -115,6 +126,10 @@ object GoogleAuthManager {
         onAuthSuccess: () -> Unit,
         onUnauthenticated: () -> Unit
     ) {
+        if (!isFirebaseConfigured(context)) {
+            onUnauthenticated()
+            return
+        }
         if (Firebase.auth.currentUser != null) {
             onAuthSuccess()
             return
@@ -298,7 +313,7 @@ object GoogleAuthManager {
         ) {
             return GoogleSignInError(
                 title = "Google Sign-In configuration error (DEVELOPER_ERROR)",
-                message = "This APK's signing SHA-1 fingerprint is not registered in Firebase Console or Google Sign-In is disabled. Register your debug/release SHA-1 under Firebase Console → Project Settings → Your Apps → com.aistudio.skyvault.kqzmpw, download updated google-services.json, and rebuild.",
+                message = "This APK's signing SHA-1 fingerprint is not registered in Firebase Console or Google Sign-In is disabled. Register your debug/release SHA-1 under Firebase Console → Project Settings → Your Apps → com.skyvault.vault, download updated google-services.json, and rebuild.",
                 isDeveloperConfigError = true
             )
         }

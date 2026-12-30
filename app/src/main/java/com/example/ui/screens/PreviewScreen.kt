@@ -54,7 +54,7 @@ import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.outlined.Delete
 import androidx.compose.material.icons.outlined.Download
-import androidx.compose.material.icons.outlined.Link
+import androidx.compose.material.icons.outlined.Share
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.rounded.AudioFile
 import androidx.compose.material.icons.rounded.Description
@@ -151,22 +151,65 @@ fun PreviewScreen(
     var isCurrentPhotoZoomed by remember { mutableStateOf(false) }
     var confirmDeleteItem by remember { mutableStateOf<VaultItem?>(null) }
 
-    fun launchOpenWith(target: VaultItem) {
+    fun exportDecryptedCopy(target: VaultItem, onReady: (android.net.Uri) -> Unit) {
         scope.launch {
-            resolvePreviewUrl(target)
-                .onSuccess { presignedUrl ->
-                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(Uri.parse(presignedUrl), target.mimeType.ifBlank { "*/*" })
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            resolvePreviewCacheFile(target)
+                .onSuccess { decryptedFile ->
+                    val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+                    val safeName = target.name
+                        .replace(Regex("[\\\\/:*?\"<>|]"), "_")
+                        .trimStart('.')
+                        .take(120)
+                        .ifBlank { "vault_file" }
+                    val exportFile = File(exportDir, safeName)
+                    val canonicalDir = exportDir.canonicalFile
+                    val canonicalFile = exportFile.canonicalFile
+                    val prefix = canonicalDir.path.trimEnd(File.separatorChar) + File.separatorChar
+                    if (!canonicalFile.path.startsWith(prefix)) {
+                        Toast.makeText(context, "Invalid export filename", Toast.LENGTH_SHORT).show()
+                        return@onSuccess
                     }
-                    val chooser = Intent.createChooser(viewIntent, "Open with")
-                    runCatching { context.startActivity(chooser) }
-                        .onFailure {
-                            Toast.makeText(context, "No external app found to open ${target.name}", Toast.LENGTH_SHORT).show()
-                        }
+                    withContext(Dispatchers.IO) {
+                        decryptedFile.copyTo(exportFile, overwrite = true)
+                    }
+                    val contentUri = androidx.core.content.FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        exportFile
+                    )
+                    onReady(contentUri)
                 }
                 .onFailure { err ->
-                    Toast.makeText(context, err.message ?: "Unable to create 6-hour stream URL", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, err.message ?: "Unable to decrypt file", Toast.LENGTH_SHORT).show()
+                }
+        }
+    }
+
+    fun launchOpenWith(target: VaultItem) {
+        exportDecryptedCopy(target) { contentUri ->
+            val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, target.mimeType.ifBlank { "*/*" })
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(viewIntent, "Open decrypted copy with")
+            runCatching { context.startActivity(chooser) }
+                .onFailure {
+                    Toast.makeText(context, "No app found to open ${target.name}", Toast.LENGTH_SHORT).show()
+                }
+        }
+    }
+
+    fun launchShareDecrypted(target: VaultItem) {
+        exportDecryptedCopy(target) { contentUri ->
+            val shareIntent = Intent(Intent.ACTION_SEND).apply {
+                type = target.mimeType.ifBlank { "application/octet-stream" }
+                putExtra(Intent.EXTRA_STREAM, contentUri)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            val chooser = Intent.createChooser(shareIntent, "Share decrypted copy of ${target.name}")
+            runCatching { context.startActivity(chooser) }
+                .onFailure {
+                    Toast.makeText(context, "No app available to share ${target.name}", Toast.LENGTH_SHORT).show()
                 }
         }
     }
@@ -325,8 +368,11 @@ fun PreviewScreen(
                     IconButton(onClick = { onDownload(activeFile) }) {
                         Icon(Icons.Outlined.Download, contentDescription = "Download file", tint = Color.White)
                     }
-                    IconButton(onClick = { onShare(activeFile.id, ShareExpiryOption.DAYS_7) }) {
-                        Icon(Icons.Outlined.Link, contentDescription = "Create share link", tint = VaultCyan)
+                    IconButton(
+                        onClick = { launchShareDecrypted(activeFile) },
+                        modifier = Modifier.testTag("preview_share_decrypted_button")
+                    ) {
+                        Icon(Icons.Outlined.Share, contentDescription = "Share decrypted copy", tint = VaultCyan)
                     }
                     IconButton(
                         onClick = { confirmDeleteItem = activeFile },
@@ -344,7 +390,7 @@ fun PreviewScreen(
             onDismissRequest = { confirmDeleteItem = null },
             title = { Text("Move to Trash?") },
             text = {
-                Text("\"${target.name}\" will be moved to Trash. You can restore it within 30 days or permanently delete all Backblaze B2 versions from Trash.")
+                Text("\"${target.name}\" will be moved to Trash. You can restore it within 30 days or permanently erase it from ${target.cloudProvider.shortName}.")
             },
             confirmButton = {
                 TextButton(
@@ -658,7 +704,7 @@ private fun VideoPreviewPane(
                             .padding(12.dp)
                     ) {
                         Text(
-                            text = if (item.b2ObjectKey != null) "Signed B2 Stream" else "Local Video",
+                            text = if (item.isZeroKnowledgeEncrypted) "Encrypted • ${item.cloudProvider.shortName}" else "Local Video",
                             style = MaterialTheme.typography.labelSmall,
                             color = VaultCyan,
                             modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
@@ -909,7 +955,7 @@ private fun AudioPreviewPane(
                     val centerY = size.height / 2f
                     for (i in 0 until bars) {
                         val norm = i.toFloat() / bars.toFloat()
-                        val amp = 0.25f + 0.75f * abs(sin(wavePhase + i * 0.55f)).toFloat()
+                        val amp = 0.25f + 0.75f * abs(sin(wavePhase + i * 0.55f))
                         val barH = size.height * amp
                         val played = norm <= progress
                         drawRoundRect(
