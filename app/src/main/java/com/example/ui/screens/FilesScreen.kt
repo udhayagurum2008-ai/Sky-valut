@@ -135,7 +135,6 @@ fun FilesScreen(
     var showNewFolderDialog by remember { mutableStateOf(false) }
     var renameTarget by remember { mutableStateOf<VaultItem?>(null) }
     var moveTargets by remember { mutableStateOf<Set<String>?>(null) }
-    var shareTarget by remember { mutableStateOf<VaultItem?>(null) }
 
     // Back handler: exit selection mode first, then walk up folder hierarchy
     BackHandler(enabled = isSelectionMode || state.currentFolderId != null) {
@@ -495,7 +494,7 @@ fun FilesScreen(
                                     onLongClick = { onToggleSelect(item.id) },
                                     onRename = { renameTarget = item },
                                     onMove = { moveTargets = setOf(item.id) },
-                                    onShare = { shareTarget = item },
+                                    onShare = {},
                                     onDownload = { onDownloadFile(item) },
                                     onToggleFavourite = { onToggleFavourite(item.id) },
                                     onDelete = { onMoveToTrash(setOf(item.id)) }
@@ -528,7 +527,7 @@ fun FilesScreen(
                                 onLongClick = { onToggleSelect(item.id) },
                                 onRename = { renameTarget = item },
                                 onMove = { moveTargets = setOf(item.id) },
-                                onShare = { shareTarget = item },
+                                onShare = {},
                                 onDownload = { onDownloadFile(item) },
                                 onToggleFavourite = { onToggleFavourite(item.id) },
                                 onDelete = { onMoveToTrash(setOf(item.id)) }
@@ -648,67 +647,6 @@ fun FilesScreen(
             confirmButton = {},
             dismissButton = {
                 TextButton(onClick = { moveTargets = null }) { Text("Cancel") }
-            }
-        )
-    }
-
-    // Create Share Link Dialog
-    shareTarget?.let { target ->
-        var selectedExpiry by remember { mutableStateOf(target.shareLink?.expiryOption ?: ShareExpiryOption.DAYS_7) }
-        AlertDialog(
-            onDismissRequest = { shareTarget = null },
-            title = { Text("Share \"${target.name}\"") },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text(
-                        text = "Choose when this link should automatically expire:",
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = colors.mutedText
-                    )
-                    ShareExpiryOption.entries.forEach { option ->
-                        val chosen = option == selectedExpiry
-                        Surface(
-                            shape = RoundedCornerShape(12.dp),
-                            color = if (chosen) MaterialTheme.colorScheme.primary.copy(alpha = 0.16f) else Color.Transparent,
-                            border = BorderStroke(
-                                1.dp,
-                                if (chosen) MaterialTheme.colorScheme.primary else colors.glassBorder
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable { selectedExpiry = option }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Text(text = option.label, style = MaterialTheme.typography.titleSmall)
-                                if (chosen) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.CheckCircle,
-                                        contentDescription = null,
-                                        tint = MaterialTheme.colorScheme.primary,
-                                        modifier = Modifier.size(18.dp)
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            },
-            confirmButton = {
-                Button(
-                    onClick = {
-                        onCreateShareLink(target.id, selectedExpiry)
-                        shareTarget = null
-                    }
-                ) {
-                    Text("Create Link")
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = { shareTarget = null }) { Text("Cancel") }
             }
         )
     }

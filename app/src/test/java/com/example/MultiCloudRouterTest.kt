@@ -101,5 +101,36 @@ class MultiCloudRouterTest {
         assertEquals(120_000L, LockoutPolicy.cooldownDurationMs(8))
         assertEquals(300_000L, LockoutPolicy.cooldownDurationMs(12))
         assertEquals(15L, LockoutPolicy.remainingSeconds(25_000L, 10_500L))
+        assertEquals(1L, LockoutPolicy.remainingSeconds(10_001L, 10_000L))
+        assertEquals(0L, LockoutPolicy.remainingSeconds(9_999L, 10_000L))
+        assertEquals(0L, LockoutPolicy.cooldownDurationMs(0))
+    }
+
+    @Test
+    fun `disabled providers are excluded and exact cap boundary routes safely`() {
+        val oracleDisabled = CloudAccountConfig(
+            provider = CloudProvider.ORACLE_OCI,
+            keyId = "ok",
+            secretKey = "os",
+            bucketName = "oci-vault",
+            endpointUrl = "https://ns.compat.objectstorage.ap-mumbai-1.oraclecloud.com",
+            enabled = false
+        )
+        val r2 = CloudAccountConfig(
+            provider = CloudProvider.CLOUDFLARE_R2,
+            keyId = "rk",
+            secretKey = "rs",
+            bucketName = "r2-vault",
+            endpointUrl = "https://acct.r2.cloudflarestorage.com",
+            safeCapBytes = 1_000L,
+            enabled = true
+        )
+        val pool = mapOf(
+            CloudProvider.ORACLE_OCI to oracleDisabled,
+            CloudProvider.CLOUDFLARE_R2 to r2
+        )
+        assertEquals(1_000L, MultiCloudRouter.totalSafePoolBytes(pool))
+        assertEquals(CloudProvider.CLOUDFLARE_R2, MultiCloudRouter.selectUploadProvider(pool, mapOf(CloudProvider.CLOUDFLARE_R2 to 500L), 500L)?.provider)
+        assertNull(MultiCloudRouter.selectUploadProvider(pool, mapOf(CloudProvider.CLOUDFLARE_R2 to 500L), 501L))
     }
 }

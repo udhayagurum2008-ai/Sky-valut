@@ -18,6 +18,7 @@ import com.example.data.MultiCloudRouter
 import com.example.data.ProviderPoolStatus
 import com.example.data.VaultCacheManager
 import com.example.data.VaultCloudPoolStore
+import com.example.data.VaultIndexManifest
 import com.example.data.VaultIndexStore
 import com.example.model.AppScreen
 import com.example.model.FileFilter
@@ -38,11 +39,16 @@ import com.example.ui.theme.ThemeMode
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileInputStream
@@ -68,6 +74,7 @@ data class SkyVaultUiState(
     val cloudAccounts: Map<CloudProvider, CloudAccountConfig> = emptyMap(),
     val providerTestStatuses: Map<CloudProvider, B2ConnectionTestResult> = emptyMap(),
     val isTestingB2Connection: Boolean = false,
+    val testingCloudProvider: CloudProvider? = null,
     val b2ConnectionTestResult: B2ConnectionTestResult? = null,
     val localCacheBytes: Long = 0L,
     val internalVaultFilesCount: Int = 0,
@@ -322,6 +329,9 @@ class SkyVaultViewModel(
 
     private val transferJobs = mutableMapOf<String, Job>()
     private var migrationJob: Job? = null
+    private val indexMutex = Mutex()
+    private val itemsMutex = Mutex()
+    private var deletedTombstones: Map<String, Long> = emptyMap()
 
     init {
         bootstrapVault()
@@ -338,13 +348,25 @@ class SkyVaultViewModel(
                 return@launch
             }
             try {
-                val localLoaded = indexStore.loadLocalIndex(dek).getOrDefault(emptyList())
-                val pruned = purgeExpiredTrashFromList(localLoaded, accounts)
-                val hydrated = hydrateDecryptedThumbnails(pruned, dek, accounts, _uiState.value.dataSaverThumbnails)
+                val manifest = indexStore.loadLocalManifest(dek).getOrDefault(VaultIndexManifest(emptyList()))
+                deletedTombstones = manifest.deletedIds
+                val purgeRes = purgeExpiredTrashFromList(manifest.items, accounts)
+                val prunedItems = purgeRes.remainingItems
+                if (purgeRes.purgedIds.isNotEmpty()) {
+                    val now = System.currentTimeMillis()
+                    deletedTombstones = VaultIndexStore.pruneTombstones(
+                        deletedTombstones + purgeRes.purgedIds.associateWith { now },
+                        now
+                    )
+                }
+                val hydrated = hydrateDecryptedThumbnails(prunedItems, dek, accounts, _uiState.value.dataSaverThumbnails)
                 _uiState.update { it.copy(items = hydrated, isLoadingSkeleton = false, syncError = null) }
+                if (purgeRes.purgedIds.isNotEmpty()) {
+                    persistAndSyncIndex(prunedItems)
+                }
                 refreshCacheAndLocalVaultStats()
 
-                // Pull remote encrypted index if available & merge missing entries
+                // Pull remote encrypted index if available & merge safely with tombstones
                 val primary = MultiCloudRouter.selectPrimaryIndexProvider(accounts)
                 if (primary != null) {
                     syncRemoteIndex(primary, dek, showFeedback = false)
@@ -358,16 +380,20 @@ class SkyVaultViewModel(
     private suspend fun persistAndSyncIndex(items: List<VaultItem>) {
         val dek = lockManager.getUnlockedDekCopy() ?: return
         try {
-            val cleanItems = items.map { it.copy(remoteThumbnailUrl = null, localUri = null) }
-            val encryptedBlob = indexStore.saveLocalIndex(dek, cleanItems).getOrNull() ?: return
-            val primary = MultiCloudRouter.selectPrimaryIndexProvider(_uiState.value.cloudAccounts)
-            if (primary != null) {
-                s3Client.putRawBytes(
-                    credentials = primary.toB2Credentials(),
-                    objectKey = VaultIndexStore.CLOUD_INDEX_OBJECT_KEY,
-                    bytes = encryptedBlob
-                ).onFailure { err ->
-                    Log.w(TAG, "Cloud index backup skipped: ${err.message}")
+            indexMutex.withLock {
+                val cleanItems = items.map { it.copy(remoteThumbnailUrl = null, localUri = null) }
+                val prunedTombstones = VaultIndexStore.pruneTombstones(deletedTombstones)
+                deletedTombstones = prunedTombstones
+                val encryptedBlob = indexStore.saveLocalIndex(dek, cleanItems, prunedTombstones).getOrNull() ?: return
+                val primary = MultiCloudRouter.selectPrimaryIndexProvider(_uiState.value.cloudAccounts)
+                if (primary != null) {
+                    s3Client.putRawBytes(
+                        credentials = primary.toB2Credentials(),
+                        objectKey = VaultIndexStore.CLOUD_INDEX_OBJECT_KEY,
+                        bytes = encryptedBlob
+                    ).onFailure { err ->
+                        Log.w(TAG, "Cloud index backup skipped: ${err.message}")
+                    }
                 }
             }
         } finally {
@@ -383,21 +409,21 @@ class SkyVaultViewModel(
         s3Client.getRawBytes(primary.toB2Credentials(), VaultIndexStore.CLOUD_INDEX_OBJECT_KEY)
             .onSuccess { remoteEnc ->
                 if (remoteEnc != null && remoteEnc.isNotEmpty()) {
-                    runCatching { VaultIndexStore.decryptIndexBlob(dek, remoteEnc) }
-                        .onSuccess { remoteItems ->
-                            val currentById = _uiState.value.items.associateBy { it.id }.toMutableMap()
-                            var added = 0
-                            remoteItems.forEach { rItem ->
-                                val local = currentById[rItem.id]
-                                if (local == null || rItem.modifiedEpochMs > local.modifiedEpochMs) {
-                                    currentById[rItem.id] = rItem
-                                    added++
-                                }
+                    runCatching { VaultIndexStore.decryptIndexManifest(dek, remoteEnc) }
+                        .onSuccess { remoteManifest ->
+                            val mergeOutcome = itemsMutex.withLock {
+                                val localManifest = VaultIndexManifest(
+                                    items = _uiState.value.items.map { it.copy(remoteThumbnailUrl = null, localUri = null) },
+                                    deletedIds = deletedTombstones
+                                )
+                                val merged = VaultIndexStore.mergeIndexManifests(localManifest, remoteManifest)
+                                deletedTombstones = merged.merged.deletedIds
+                                merged
                             }
-                            if (added > 0) {
-                                val merged = currentById.values.toList()
+                            if (mergeOutcome.remoteChangesApplied > 0) {
+                                val mergedItems = mergeOutcome.merged.items
                                 val hydrated = hydrateDecryptedThumbnails(
-                                    merged,
+                                    mergedItems,
                                     dek,
                                     _uiState.value.cloudAccounts,
                                     _uiState.value.dataSaverThumbnails
@@ -406,10 +432,14 @@ class SkyVaultViewModel(
                                     it.copy(
                                         items = hydrated,
                                         syncError = null,
-                                        snackbarMessage = if (showFeedback) "Synced $added update(s) from ${primary.provider.shortName}" else it.snackbarMessage
+                                        snackbarMessage = if (showFeedback) {
+                                            "Synced ${mergeOutcome.remoteChangesApplied} update(s) from ${primary.provider.shortName}"
+                                        } else it.snackbarMessage
                                     )
                                 }
-                                indexStore.saveLocalIndex(dek, merged.map { it.copy(remoteThumbnailUrl = null, localUri = null) })
+                                indexMutex.withLock {
+                                    indexStore.saveLocalIndex(dek, mergedItems, deletedTombstones)
+                                }
                             } else if (showFeedback) {
                                 showMessage("Encrypted vault is up to date across your cloud pool")
                             }
@@ -453,6 +483,7 @@ class SkyVaultViewModel(
                         }.getOrNull()
                         if (plainJpeg != null && plainJpeg.isNotEmpty()) {
                             runCatching { FileOutputStream(cachedThumb).use { it.write(plainJpeg) } }
+                            VaultCryptoEngine.zeroOut(plainJpeg)
                             item.copy(remoteThumbnailUrl = cachedThumb.toURI().toString())
                         } else item
                     } else item
@@ -486,11 +517,14 @@ class SkyVaultViewModel(
 
     fun testCloudConnection(config: CloudAccountConfig) {
         viewModelScope.launch {
-            _uiState.update { it.copy(isTestingB2Connection = true, b2ConnectionTestResult = null) }
+            _uiState.update {
+                it.copy(isTestingB2Connection = true, testingCloudProvider = config.provider, b2ConnectionTestResult = null)
+            }
             val result = s3Client.testConnection(config.toB2Credentials())
             _uiState.update {
                 it.copy(
                     isTestingB2Connection = false,
+                    testingCloudProvider = null,
                     b2ConnectionTestResult = result,
                     providerTestStatuses = it.providerTestStatuses + (config.provider to result)
                 )
@@ -503,15 +537,23 @@ class SkyVaultViewModel(
             val validationError = config.validate()
             if (validationError != null) {
                 val res = B2ConnectionTestResult(B2ConnectionStatus.NETWORK_ERROR, validationError)
-                _uiState.update { it.copy(b2ConnectionTestResult = res) }
+                _uiState.update {
+                    it.copy(
+                        b2ConnectionTestResult = res,
+                        providerTestStatuses = it.providerTestStatuses + (config.provider to res)
+                    )
+                }
                 return@launch
             }
-            _uiState.update { it.copy(isTestingB2Connection = true, b2ConnectionTestResult = null) }
+            _uiState.update {
+                it.copy(isTestingB2Connection = true, testingCloudProvider = config.provider, b2ConnectionTestResult = null)
+            }
             val testResult = s3Client.testConnection(config.toB2Credentials())
             if (testResult.status != B2ConnectionStatus.CONNECTED) {
                 _uiState.update {
                     it.copy(
                         isTestingB2Connection = false,
+                        testingCloudProvider = null,
                         b2ConnectionTestResult = testResult,
                         providerTestStatuses = it.providerTestStatuses + (config.provider to testResult),
                         snackbarMessage = testResult.message
@@ -525,6 +567,7 @@ class SkyVaultViewModel(
                     _uiState.update {
                         it.copy(
                             isTestingB2Connection = false,
+                            testingCloudProvider = null,
                             cloudAccounts = updated,
                             b2ConnectionTestResult = testResult,
                             providerTestStatuses = it.providerTestStatuses + (config.provider to testResult),
@@ -535,7 +578,11 @@ class SkyVaultViewModel(
                 }
                 .onFailure { err ->
                     _uiState.update {
-                        it.copy(isTestingB2Connection = false, snackbarMessage = err.message ?: "Failed to save provider keys")
+                        it.copy(
+                            isTestingB2Connection = false,
+                            testingCloudProvider = null,
+                            snackbarMessage = err.message ?: "Failed to save provider keys"
+                        )
                     }
                 }
         }
@@ -558,6 +605,7 @@ class SkyVaultViewModel(
                 it.copy(
                     cloudAccounts = updated,
                     b2ConnectionTestResult = null,
+                    providerTestStatuses = it.providerTestStatuses - provider,
                     snackbarMessage = "Removed ${provider.shortName} keys from this phone"
                 )
             }
@@ -617,9 +665,10 @@ class SkyVaultViewModel(
             var succeeded = 0
             var failed = 0
             var freedBytes = 0L
-            val updatedItems = _uiState.value.items.toMutableList()
+            val migratedMap = linkedMapOf<String, CloudProvider>()
 
             localItems.forEachIndexed { idx, item ->
+                currentCoroutineContext().ensureActive()
                 val objKey = item.b2ObjectKey ?: return@forEachIndexed
                 val encFile = localVaultStore.encryptedFileFor(objKey)
                 if (!encFile.exists()) {
@@ -627,8 +676,13 @@ class SkyVaultViewModel(
                     return@forEachIndexed
                 }
 
-                val usageByProvider = computeUsageByProvider(updatedItems)
-                val targetCfg = MultiCloudRouter.selectUploadProvider(accounts, usageByProvider, encFile.length())
+                val encFileSize = encFile.length()
+                val usageByProvider = computeUsageByProvider(
+                    _uiState.value.items.map { existing ->
+                        migratedMap[existing.id]?.let { existing.copy(cloudProvider = it) } ?: existing
+                    }
+                )
+                val targetCfg = MultiCloudRouter.selectUploadProvider(accounts, usageByProvider, encFileSize)
                 if (targetCfg == null) {
                     failed++
                     return@forEachIndexed
@@ -662,30 +716,44 @@ class SkyVaultViewModel(
                             }
                         }
                     )
-                    // Upload encrypted thumbnail too if present locally
+                    // Upload encrypted thumbnail too if present locally — delete local copy ONLY after cloud upload succeeds
                     item.b2ThumbnailKey?.let { tKey ->
                         localVaultStore.readEncryptedBytes(tKey)?.let { tBytes ->
-                            s3Client.putRawBytes(targetCfg.toB2Credentials(), tKey, tBytes)
-                            localVaultStore.deleteEncryptedObject(tKey)
+                            val thumbUpload = s3Client.putRawBytes(targetCfg.toB2Credentials(), tKey, tBytes)
+                            if (thumbUpload.isSuccess) {
+                                localVaultStore.deleteEncryptedObject(tKey)
+                            }
                         }
                     }
                     // Delete local encrypted blob ONLY after HEAD verification succeeded
                     localVaultStore.deleteEncryptedObject(objKey)
-                    val listIdx = updatedItems.indexOfFirst { it.id == item.id }
-                    if (listIdx >= 0) {
-                        updatedItems[listIdx] = updatedItems[listIdx].copy(cloudProvider = targetCfg.provider)
-                    }
+                    migratedMap[item.id] = targetCfg.provider
                     succeeded++
-                    freedBytes += encFile.length()
+                    freedBytes += encFileSize
                 }.onFailure { err ->
                     Log.w(TAG, "Migration failed for ${item.id}: ${err.message}")
                     failed++
                 }
             }
 
+            val updatedItems = if (migratedMap.isNotEmpty()) {
+                val nowMs = System.currentTimeMillis()
+                itemsMutex.withLock {
+                    val next = _uiState.value.items.map { existing ->
+                        val newProvider = migratedMap[existing.id]
+                        if (newProvider != null) {
+                            existing.copy(cloudProvider = newProvider, modifiedEpochMs = nowMs)
+                        } else existing
+                    }
+                    _uiState.update { it.copy(items = next) }
+                    next
+                }
+            } else {
+                _uiState.value.items
+            }
+
             _uiState.update {
                 it.copy(
-                    items = updatedItems,
                     migrationProgress = MigrationProgress(
                         isRunning = false,
                         totalFiles = localItems.size,
@@ -694,11 +762,17 @@ class SkyVaultViewModel(
                         succeededCount = succeeded,
                         failedCount = failed,
                         freedBytes = freedBytes,
-                        lastSummary = "Synced $succeeded of ${localItems.size} encrypted file(s) to cloud pool"
+                        lastSummary = buildString {
+                            append("Synced $succeeded of ${localItems.size} encrypted file(s) to cloud pool")
+                            if (freedBytes > 0L) append(" (${com.example.model.VaultFormatters.formatSize(freedBytes)} freed)")
+                            if (failed > 0) append(" • $failed kept locally")
+                        }
                     )
                 )
             }
-            persistAndSyncIndex(updatedItems)
+            if (migratedMap.isNotEmpty()) {
+                persistAndSyncIndex(updatedItems)
+            }
             refreshCacheAndLocalVaultStats()
         }
     }
@@ -706,32 +780,38 @@ class SkyVaultViewModel(
     // --- Smart Auto-Organizer (100% On-Device) ---
 
     fun autoOrganizeVault() {
-        val suggestions = SmartVaultOrganizer.buildOrganizeSuggestions(_uiState.value.items)
-        if (suggestions.isEmpty()) {
-            showMessage("Every file is already neatly sorted!")
-            return
-        }
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.toMutableList()
-            var organized = 0
-            for (s in suggestions) {
-                val folderId = ensureSmartFolderHierarchy(nextItems, s.targetFolderPath)
-                val idx = nextItems.indexOfFirst { it.id == s.itemId }
-                if (idx >= 0) {
-                    nextItems[idx] = nextItems[idx].copy(
-                        parentFolderId = folderId,
-                        smartCategory = s.targetCategory.name
-                    )
-                    organized++
+            val (nextItems, organized) = itemsMutex.withLock {
+                val suggestions = SmartVaultOrganizer.buildOrganizeSuggestions(_uiState.value.items)
+                if (suggestions.isEmpty()) return@withLock _uiState.value.items to 0
+                val mutable = _uiState.value.items.toMutableList()
+                val nowMs = System.currentTimeMillis()
+                var count = 0
+                for (s in suggestions) {
+                    val folderId = ensureSmartFolderHierarchy(mutable, s.targetFolderPath)
+                    val idx = mutable.indexOfFirst { it.id == s.itemId }
+                    if (idx >= 0) {
+                        mutable[idx] = mutable[idx].copy(
+                            parentFolderId = folderId,
+                            smartCategory = s.targetCategory.name,
+                            modifiedEpochMs = nowMs
+                        )
+                        count++
+                    }
                 }
+                _uiState.update {
+                    it.copy(
+                        items = mutable,
+                        snackbarMessage = "Organized $count file${if (count == 1) "" else "s"} into Smart Folders"
+                    )
+                }
+                mutable.toList() to count
             }
-            _uiState.update {
-                it.copy(
-                    items = nextItems,
-                    snackbarMessage = "Organized $organized file${if (organized == 1) "" else "s"} into Smart Folders"
-                )
+            if (organized == 0) {
+                showMessage("Every file is already neatly sorted!")
+            } else {
+                persistAndSyncIndex(nextItems)
             }
-            persistAndSyncIndex(nextItems)
         }
     }
 
@@ -934,11 +1014,15 @@ class SkyVaultViewModel(
 
     fun toggleFavourite(itemId: String) {
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.map {
-                if (it.id == itemId) it.copy(isFavourite = !it.isFavourite) else it
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                val next = _uiState.value.items.map {
+                    if (it.id == itemId) it.copy(isFavourite = !it.isFavourite, modifiedEpochMs = nowMs) else it
+                }
+                val nowFav = next.find { it.id == itemId }?.isFavourite == true
+                _uiState.update { it.copy(items = next, snackbarMessage = if (nowFav) "Added to Starred" else "Removed from Starred") }
+                next
             }
-            val nowFav = nextItems.find { it.id == itemId }?.isFavourite == true
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = if (nowFav) "Added to Starred" else "Removed from Starred") }
             persistAndSyncIndex(nextItems)
         }
     }
@@ -948,8 +1032,14 @@ class SkyVaultViewModel(
         if (ids.isEmpty()) return
         clearSelection()
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.map { if (it.id in ids) it.copy(isFavourite = true) else it }
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Starred ${ids.size} item(s)") }
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                val next = _uiState.value.items.map {
+                    if (it.id in ids) it.copy(isFavourite = true, modifiedEpochMs = nowMs) else it
+                }
+                _uiState.update { it.copy(items = next, snackbarMessage = "Starred ${ids.size} item(s)") }
+                next
+            }
             persistAndSyncIndex(nextItems)
         }
     }
@@ -957,31 +1047,37 @@ class SkyVaultViewModel(
     fun createFolder(name: String) {
         val clean = name.trim().replace("/", "_")
         if (clean.isEmpty()) return
-        val parent = _uiState.value.currentFolderId
-        val duplicate = _uiState.value.activeItems.any {
-            it.isFolder && it.parentFolderId == parent && it.name.equals(clean, ignoreCase = true)
-        }
-        if (duplicate) {
-            showMessage("Folder \"$clean\" already exists here")
-            return
-        }
         viewModelScope.launch {
-            val folder = VaultItem(
-                id = "dir_" + VaultCryptoEngine.generateOpaqueObjectId().take(16),
-                name = clean,
-                type = VaultFileType.FOLDER,
-                parentFolderId = parent,
-                sizeBytes = 0L,
-                encryptedSizeBytes = 0L,
-                mimeType = "inode/directory",
-                modifiedLabel = "Just now",
-                modifiedEpochMs = System.currentTimeMillis(),
-                cloudProvider = CloudProvider.LOCAL_VAULT,
-                isZeroKnowledgeEncrypted = true
-            )
-            val nextItems = _uiState.value.items + folder
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Created encrypted folder \"$clean\"") }
-            persistAndSyncIndex(nextItems)
+            val created = itemsMutex.withLock {
+                val parent = _uiState.value.currentFolderId
+                val duplicate = _uiState.value.activeItems.any {
+                    it.isFolder && it.parentFolderId == parent && it.name.equals(clean, ignoreCase = true)
+                }
+                if (duplicate) {
+                    return@withLock null
+                }
+                val folder = VaultItem(
+                    id = "dir_" + VaultCryptoEngine.generateOpaqueObjectId().take(16),
+                    name = clean,
+                    type = VaultFileType.FOLDER,
+                    parentFolderId = parent,
+                    sizeBytes = 0L,
+                    encryptedSizeBytes = 0L,
+                    mimeType = "inode/directory",
+                    modifiedLabel = "Just now",
+                    modifiedEpochMs = System.currentTimeMillis(),
+                    cloudProvider = CloudProvider.LOCAL_VAULT,
+                    isZeroKnowledgeEncrypted = true
+                )
+                val next = _uiState.value.items + folder
+                _uiState.update { it.copy(items = next, snackbarMessage = "Created encrypted folder \"$clean\"") }
+                next
+            }
+            if (created == null) {
+                showMessage("Folder \"$clean\" already exists here")
+            } else {
+                persistAndSyncIndex(created)
+            }
         }
     }
 
@@ -989,13 +1085,17 @@ class SkyVaultViewModel(
         val clean = newName.trim().replace("/", "_")
         if (clean.isEmpty()) return
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.map { item ->
-                if (item.id == itemId) {
-                    val cat = if (item.isFolder) item.smartCategory else SmartVaultOrganizer.classify(clean, item.mimeType, item.type).name
-                    item.copy(name = clean, smartCategory = cat, modifiedEpochMs = System.currentTimeMillis(), modifiedLabel = "Just now")
-                } else item
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                val next = _uiState.value.items.map { item ->
+                    if (item.id == itemId) {
+                        val cat = if (item.isFolder) item.smartCategory else SmartVaultOrganizer.classify(clean, item.mimeType, item.type).name
+                        item.copy(name = clean, smartCategory = cat, modifiedEpochMs = nowMs, modifiedLabel = "Just now")
+                    } else item
+                }
+                _uiState.update { it.copy(items = next, snackbarMessage = "Renamed inside encrypted index to \"$clean\"") }
+                next
             }
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Renamed inside encrypted index to \"$clean\"") }
             persistAndSyncIndex(nextItems)
         }
     }
@@ -1009,55 +1109,74 @@ class SkyVaultViewModel(
         }
         clearSelection()
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.map {
-                if (it.id in itemIds) it.copy(parentFolderId = targetFolderId, modifiedEpochMs = System.currentTimeMillis()) else it
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                val next = _uiState.value.items.map {
+                    if (it.id in itemIds) it.copy(parentFolderId = targetFolderId, modifiedEpochMs = nowMs) else it
+                }
+                _uiState.update { it.copy(items = next, snackbarMessage = "Moved ${itemIds.size} item(s) cleanly") }
+                next
             }
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Moved ${itemIds.size} item(s) cleanly") }
             persistAndSyncIndex(nextItems)
         }
     }
 
     fun moveToTrash(itemIds: Set<String>) {
         if (itemIds.isEmpty()) return
-        val allToTrash = _uiState.value.collectDescendantIds(itemIds, includeTrashed = false)
-        val currentlyInsideTrashed = _uiState.value.currentFolderId in allToTrash
-        val nowMs = System.currentTimeMillis()
         clearSelection()
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.map {
-                if (it.id in allToTrash) {
-                    it.copy(isTrashed = true, trashedAtMs = nowMs, trashedDaysLeft = 30, modifiedLabel = "In Trash • 30d left")
-                } else it
-            }
-            _uiState.update {
-                it.copy(
-                    items = nextItems,
-                    currentFolderId = if (currentlyInsideTrashed) null else it.currentFolderId,
-                    snackbarMessage = "Moved ${itemIds.size} item(s) to Trash"
-                )
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                val state = _uiState.value
+                val allToTrash = state.collectDescendantIds(itemIds, includeTrashed = false)
+                val currentlyInsideTrashed = state.currentFolderId in allToTrash
+                val next = state.items.map {
+                    if (it.id in allToTrash) {
+                        it.copy(
+                            isTrashed = true,
+                            trashedAtMs = nowMs,
+                            trashedDaysLeft = 30,
+                            modifiedEpochMs = nowMs,
+                            modifiedLabel = "In Trash • 30d left"
+                        )
+                    } else it
+                }
+                _uiState.update {
+                    it.copy(
+                        items = next,
+                        currentFolderId = if (currentlyInsideTrashed) null else it.currentFolderId,
+                        snackbarMessage = "Moved ${itemIds.size} item(s) to Trash"
+                    )
+                }
+                next
             }
             persistAndSyncIndex(nextItems)
         }
     }
 
     fun restoreFromTrash(itemId: String) {
-        val state = _uiState.value
-        val target = state.items.find { it.id == itemId } ?: return
-        val toRestore = if (target.isFolder) state.collectDescendantIds(setOf(itemId), includeTrashed = true) else setOf(itemId)
-        val parentIsTrashed = target.parentFolderId != null && state.items.any { it.id == target.parentFolderId && it.isTrashed }
         viewModelScope.launch {
-            val nextItems = _uiState.value.items.map {
-                if (it.id in toRestore) {
-                    it.copy(
-                        isTrashed = false,
-                        trashedAtMs = null,
-                        parentFolderId = if (parentIsTrashed && it.id == itemId) null else it.parentFolderId,
-                        modifiedLabel = formatRelativeDate(it.modifiedEpochMs)
-                    )
-                } else it
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                val state = _uiState.value
+                val target = state.items.find { it.id == itemId } ?: return@withLock null
+                val toRestore = if (target.isFolder) state.collectDescendantIds(setOf(itemId), includeTrashed = true) else setOf(itemId)
+                val parentIsTrashed = target.parentFolderId != null && state.items.any { it.id == target.parentFolderId && it.isTrashed }
+                val next = state.items.map {
+                    if (it.id in toRestore) {
+                        it.copy(
+                            isTrashed = false,
+                            trashedAtMs = null,
+                            modifiedEpochMs = nowMs,
+                            parentFolderId = if (parentIsTrashed && it.id == itemId) null else it.parentFolderId,
+                            modifiedLabel = formatRelativeDate(nowMs)
+                        )
+                    } else it
+                }
+                _uiState.update { it.copy(items = next, snackbarMessage = "Restored from Trash") }
+                next
             }
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Restored from Trash") }
-            persistAndSyncIndex(nextItems)
+            if (nextItems != null) persistAndSyncIndex(nextItems)
         }
     }
 
@@ -1066,10 +1185,26 @@ class SkyVaultViewModel(
         val idsToPurge = state.collectDescendantIds(setOf(itemId), includeTrashed = true)
         val targets = state.items.filter { it.id in idsToPurge }
         viewModelScope.launch {
-            purgeObjectsFromStorage(targets, state.cloudAccounts)
-            val nextItems = _uiState.value.items.filterNot { it.id in idsToPurge }
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Permanently erased ${targets.size} item(s)") }
-            persistAndSyncIndex(nextItems)
+            val failedIds = purgeObjectsFromStorage(targets, _uiState.value.cloudAccounts)
+            val succeededIds = computePurgedIdsRespectingFailures(targets, failedIds)
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                if (succeededIds.isNotEmpty()) {
+                    deletedTombstones = VaultIndexStore.pruneTombstones(
+                        deletedTombstones + succeededIds.associateWith { nowMs },
+                        nowMs
+                    )
+                }
+                val next = _uiState.value.items.filterNot { it.id in succeededIds }
+                val msg = when {
+                    failedIds.isEmpty() -> "Permanently erased ${succeededIds.size} item(s)"
+                    succeededIds.isEmpty() -> "Cloud delete failed — kept in Trash to avoid orphaned storage."
+                    else -> "Erased ${succeededIds.size} item(s); ${failedIds.size} kept in Trash due to cloud error."
+                }
+                _uiState.update { it.copy(items = next, snackbarMessage = msg) }
+                next
+            }
+            if (succeededIds.isNotEmpty()) persistAndSyncIndex(nextItems)
             refreshCacheAndLocalVaultStats()
         }
     }
@@ -1078,44 +1213,99 @@ class SkyVaultViewModel(
         val trashed = _uiState.value.trashedItems
         if (trashed.isEmpty()) return
         viewModelScope.launch {
-            purgeObjectsFromStorage(trashed, _uiState.value.cloudAccounts)
-            val ids = trashed.map { it.id }.toSet()
-            val nextItems = _uiState.value.items.filterNot { it.id in ids }
-            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Permanently erased ${trashed.size} trashed item(s)") }
-            persistAndSyncIndex(nextItems)
+            val failedIds = purgeObjectsFromStorage(trashed, _uiState.value.cloudAccounts)
+            val succeededIds = computePurgedIdsRespectingFailures(trashed, failedIds)
+            val nowMs = System.currentTimeMillis()
+            val nextItems = itemsMutex.withLock {
+                if (succeededIds.isNotEmpty()) {
+                    deletedTombstones = VaultIndexStore.pruneTombstones(
+                        deletedTombstones + succeededIds.associateWith { nowMs },
+                        nowMs
+                    )
+                }
+                val next = _uiState.value.items.filterNot { it.id in succeededIds }
+                val msg = when {
+                    failedIds.isEmpty() -> "Permanently erased ${succeededIds.size} trashed item(s)"
+                    succeededIds.isEmpty() -> "Cloud delete failed — items kept in Trash so quota isn't leaked."
+                    else -> "Erased ${succeededIds.size} item(s); ${failedIds.size} kept in Trash due to cloud error."
+                }
+                _uiState.update { it.copy(items = next, snackbarMessage = msg) }
+                next
+            }
+            if (succeededIds.isNotEmpty()) persistAndSyncIndex(nextItems)
             refreshCacheAndLocalVaultStats()
         }
+    }
+
+    private fun computePurgedIdsRespectingFailures(
+        targets: List<VaultItem>,
+        failedIds: Set<String>
+    ): Set<String> {
+        if (failedIds.isEmpty()) return targets.map { it.id }.toSet()
+        // Keep any ancestor folder that still contains a failed child
+        val byId = targets.associateBy { it.id }
+        val protectedIds = failedIds.toMutableSet()
+        failedIds.forEach { fid ->
+            var cursor = byId[fid]?.parentFolderId
+            var guard = 0
+            while (cursor != null && guard < 16) {
+                protectedIds.add(cursor)
+                cursor = byId[cursor]?.parentFolderId
+                guard++
+            }
+        }
+        return targets.map { it.id }.filterNot { it in protectedIds }.toSet()
     }
 
     private suspend fun purgeObjectsFromStorage(
         targets: List<VaultItem>,
         accounts: Map<CloudProvider, CloudAccountConfig>
-    ) {
+    ): Set<String> {
+        val failedIds = mutableSetOf<String>()
         targets.forEach { item ->
             if (item.isFolder) return@forEach
             val keys = listOfNotNull(item.b2ObjectKey, item.b2ThumbnailKey)
+            var itemFailed = false
             keys.forEach { key ->
                 if (item.cloudProvider == CloudProvider.LOCAL_VAULT) {
-                    localVaultStore.deleteEncryptedObject(key)
+                    val deleted = localVaultStore.deleteEncryptedObject(key)
+                    if (!deleted) itemFailed = true
                 } else {
-                    accounts[item.cloudProvider]?.let { cfg ->
-                        s3Client.deleteObjectAllVersions(cfg.toB2Credentials(), key)
+                    val cfg = accounts[item.cloudProvider]
+                    if (cfg == null) {
+                        itemFailed = true
+                    } else {
+                        val res = s3Client.deleteObjectAllVersions(cfg.toB2Credentials(), key)
+                        if (res.isFailure) {
+                            Log.w(TAG, "Cloud delete failed for ${item.id} ($key): ${res.exceptionOrNull()?.message}")
+                            itemFailed = true
+                        }
                     }
                 }
             }
+            if (itemFailed) failedIds.add(item.id)
         }
+        return failedIds
     }
+
+    private data class ExpiredPurgeResult(
+        val remainingItems: List<VaultItem>,
+        val purgedIds: Set<String>
+    )
 
     private suspend fun purgeExpiredTrashFromList(
         items: List<VaultItem>,
         accounts: Map<CloudProvider, CloudAccountConfig>
-    ): List<VaultItem> {
+    ): ExpiredPurgeResult {
         val cutoff = System.currentTimeMillis() - 30L * 86_400_000L
         val expired = items.filter { it.isTrashed && it.trashedAtMs != null && it.trashedAtMs <= cutoff }
-        if (expired.isEmpty()) return items
-        purgeObjectsFromStorage(expired, accounts)
-        val expiredIds = expired.map { it.id }.toSet()
-        return items.filterNot { it.id in expiredIds }
+        if (expired.isEmpty()) return ExpiredPurgeResult(items, emptySet())
+        val failedIds = purgeObjectsFromStorage(expired, accounts)
+        val purgedIds = computePurgedIdsRespectingFailures(expired, failedIds)
+        return ExpiredPurgeResult(
+            remainingItems = items.filterNot { it.id in purgedIds },
+            purgedIds = purgedIds
+        )
     }
 
     // --- Controlled Privacy Policy (No public unencrypted URLs!) ---
@@ -1214,40 +1404,56 @@ class SkyVaultViewModel(
 
             try {
                 // 1) Client-side AES-256-GCM chunked encryption (zero plaintext ever leaves device)
+                val jobContext = currentCoroutineContext()
                 val encResult = withContext(Dispatchers.IO) {
                     val uriSize = s3Client.resolveExactUriSizePublic(parsedUri, tx.totalBytes)
                     appContext.contentResolver.openInputStream(parsedUri)?.use { input ->
                         FileOutputStream(stagedEncFile).use { encOut ->
-                            VaultCryptoEngine.encryptStream(dek, input, encOut) { readBytes ->
-                                val frac = if (uriSize > 0L) (readBytes.toDouble() / uriSize.toDouble()).coerceIn(0.0, 1.0) else 0.5
-                                _uiState.update { st ->
-                                    st.copy(transfers = st.transfers.map {
-                                        if (it.id == transferId) {
-                                            it.copy(
-                                                phaseLabel = "Encrypting (AES-256-GCM)",
-                                                uploadedBytes = (readBytes * 0.4).toLong(),
-                                                totalBytes = uriSize.coerceAtLeast(1L)
-                                            )
-                                        } else it
-                                    })
+                            VaultCryptoEngine.encryptStream(
+                                dek = dek,
+                                input = input,
+                                output = encOut,
+                                onBytesRead = { readBytes ->
+                                    _uiState.update { st ->
+                                        st.copy(transfers = st.transfers.map {
+                                            if (it.id == transferId) {
+                                                it.copy(
+                                                    phaseLabel = "Encrypting (AES-256-GCM)",
+                                                    uploadedBytes = readBytes.coerceAtMost(uriSize.coerceAtLeast(1L)),
+                                                    totalBytes = uriSize.coerceAtLeast(1L),
+                                                    speedBytesPerSec = 0L
+                                                )
+                                            } else it
+                                        })
+                                    }
+                                },
+                                checkCancelled = {
+                                    if (!jobContext.isActive) throw CancellationException("Upload cancelled during encryption")
                                 }
-                            }
+                            )
                         }
                     } ?: throw IllegalStateException("Unable to read selected file.")
                 }
 
                 // 2) Route automatically to the provider with most safe free headroom
                 val accounts = _uiState.value.cloudAccounts
+                val hasEnabledRemote = accounts.values.any { it.provider.isRemoteCloud && it.enabled && it.isComplete }
                 val usageMap = computeUsageByProvider(_uiState.value.items)
                 val chosenCloud = MultiCloudRouter.selectUploadProvider(accounts, usageMap, encResult.encryptedBytes)
+                val cloudPoolFullFallback = hasEnabledRemote && chosenCloud == null
                 val targetProvider = chosenCloud?.provider ?: CloudProvider.LOCAL_VAULT
 
                 _uiState.update { st ->
                     st.copy(transfers = st.transfers.map {
                         if (it.id == transferId) {
                             it.copy(
-                                phaseLabel = if (chosenCloud != null) "Uploading ciphertext" else "Saving encrypted locally",
+                                phaseLabel = when {
+                                    chosenCloud != null -> "Uploading ciphertext"
+                                    cloudPoolFullFallback -> "Pool full • Saving on-device"
+                                    else -> "Saving encrypted locally"
+                                },
                                 targetProviderLabel = targetProvider.shortName,
+                                uploadedBytes = 0L,
                                 totalBytes = encResult.encryptedBytes
                             )
                         } else it
@@ -1259,100 +1465,112 @@ class SkyVaultViewModel(
                 val rawThumb = withContext(Dispatchers.IO) { s3Client.generateThumbnailBytesFromUri(parsedUri, tx.mimeType) }
                 val encThumb = rawThumb?.let { VaultCryptoEngine.encryptBytes(dek, it, "skyvault_thumb_v2".toByteArray(Charsets.UTF_8)) }
 
-                if (chosenCloud != null) {
-                    s3Client.uploadFileDirect(
-                        credentials = chosenCloud.toB2Credentials(),
-                        sourceFile = stagedEncFile,
-                        objectKey = opaqueObjectKey,
-                        mimeType = "application/octet-stream",
-                        onProgress = { tick ->
-                            _uiState.update { st ->
-                                st.copy(transfers = st.transfers.map {
-                                    if (it.id == transferId) {
-                                        it.copy(
-                                            uploadedBytes = tick.uploadedBytes,
-                                            totalBytes = tick.totalBytes,
-                                            speedBytesPerSec = tick.speedBytesPerSec,
-                                            currentPart = tick.currentPart,
-                                            totalParts = tick.totalParts
-                                        )
-                                    } else it
-                                })
+                try {
+                    if (chosenCloud != null) {
+                        s3Client.uploadFileDirect(
+                            credentials = chosenCloud.toB2Credentials(),
+                            sourceFile = stagedEncFile,
+                            objectKey = opaqueObjectKey,
+                            mimeType = "application/octet-stream",
+                            onProgress = { tick ->
+                                _uiState.update { st ->
+                                    st.copy(transfers = st.transfers.map {
+                                        if (it.id == transferId) {
+                                            it.copy(
+                                                uploadedBytes = tick.uploadedBytes,
+                                                totalBytes = tick.totalBytes,
+                                                speedBytesPerSec = tick.speedBytesPerSec,
+                                                currentPart = tick.currentPart,
+                                                totalParts = tick.totalParts
+                                            )
+                                        } else it
+                                    })
+                                }
+                            }
+                        )
+                        if (encThumb != null) {
+                            s3Client.putRawBytes(chosenCloud.toB2Credentials(), opaqueThumbKey, encThumb)
+                                .onSuccess { uploadedThumbKey = opaqueThumbKey }
+                        }
+                    } else {
+                        withContext(Dispatchers.IO) {
+                            localVaultStore.importEncryptedFile(opaqueObjectKey, stagedEncFile)
+                            if (encThumb != null) {
+                                localVaultStore.saveEncryptedBytes(opaqueThumbKey, encThumb)
+                                uploadedThumbKey = opaqueThumbKey
                             }
                         }
-                    )
-                    if (encThumb != null) {
-                        s3Client.putRawBytes(chosenCloud.toB2Credentials(), opaqueThumbKey, encThumb)
-                            .onSuccess { uploadedThumbKey = opaqueThumbKey }
                     }
-                } else {
-                    withContext(Dispatchers.IO) {
-                        val dest = localVaultStore.encryptedFileFor(opaqueObjectKey)
-                        stagedEncFile.copyTo(dest, overwrite = true)
-                        if (encThumb != null) {
-                            localVaultStore.saveEncryptedBytes(opaqueThumbKey, encThumb)
-                            uploadedThumbKey = opaqueThumbKey
+
+                    // 4) Auto-organize cleanly inside encrypted index on-device (serialized via itemsMutex)
+                    val nowMs = System.currentTimeMillis()
+                    val duration = withContext(Dispatchers.IO) { s3Client.extractDurationLabelFromUri(parsedUri, tx.mimeType) }
+                    val category = SmartVaultOrganizer.classify(tx.fileName, tx.mimeType, tx.fileType)
+
+                    val localThumbUri = if (rawThumb != null && _uiState.value.dataSaverThumbnails) {
+                        val thumbFile = cacheManager.previewFileFor("thumb_$opaqueId", "thumb.jpg")
+                        runCatching { FileOutputStream(thumbFile).use { it.write(rawThumb) } }
+                        thumbFile.toURI().toString()
+                    } else null
+
+                    val nextItems = itemsMutex.withLock {
+                        val mutable = _uiState.value.items.toMutableList()
+                        val targetFolderId = if (tx.parentFolderId == null && _uiState.value.isAutoOrganizeEnabled) {
+                            val path = SmartVaultOrganizer.suggestFolderPath(tx.fileName, tx.mimeType, tx.fileType, nowMs)
+                            ensureSmartFolderHierarchy(mutable, path)
+                        } else tx.parentFolderId
+
+                        val newItem = VaultItem(
+                            id = opaqueId,
+                            name = tx.fileName,
+                            type = tx.fileType,
+                            parentFolderId = targetFolderId,
+                            sizeBytes = encResult.plaintextBytes,
+                            encryptedSizeBytes = encResult.encryptedBytes,
+                            mimeType = tx.mimeType,
+                            modifiedLabel = "Just now",
+                            modifiedEpochMs = nowMs,
+                            remoteThumbnailUrl = localThumbUri,
+                            durationLabel = duration,
+                            b2VersionsCount = 1,
+                            b2ObjectKey = opaqueObjectKey,
+                            b2ThumbnailKey = uploadedThumbKey,
+                            cloudProvider = targetProvider,
+                            smartCategory = category.name,
+                            contentSha256 = encResult.plaintextSha256Hex,
+                            isZeroKnowledgeEncrypted = true
+                        )
+                        mutable.add(newItem)
+
+                        val snackbar = if (cloudPoolFullFallback) {
+                            "Cloud pool full (safe cap reached) — encrypted & saved on-device instead"
+                        } else {
+                            "Encrypted & filed in ${category.shortBadge} (${targetProvider.shortName})"
                         }
+                        _uiState.update { st ->
+                            st.copy(
+                                items = mutable,
+                                transfers = st.transfers.map {
+                                    if (it.id == transferId) {
+                                        it.copy(
+                                            uploadedBytes = encResult.encryptedBytes,
+                                            totalBytes = encResult.encryptedBytes,
+                                            speedBytesPerSec = 0L,
+                                            status = UploadStatus.COMPLETED,
+                                            targetProviderLabel = targetProvider.shortName
+                                        )
+                                    } else it
+                                },
+                                snackbarMessage = snackbar
+                            )
+                        }
+                        mutable.toList()
                     }
+                    persistAndSyncIndex(nextItems)
+                    refreshCacheAndLocalVaultStats()
+                } finally {
+                    VaultCryptoEngine.zeroOut(rawThumb)
                 }
-
-                // 4) Auto-organize cleanly inside encrypted index on-device
-                val nowMs = System.currentTimeMillis()
-                val duration = withContext(Dispatchers.IO) { s3Client.extractDurationLabelFromUri(parsedUri, tx.mimeType) }
-                val category = SmartVaultOrganizer.classify(tx.fileName, tx.mimeType, tx.fileType)
-                val nextItems = _uiState.value.items.toMutableList()
-                val targetFolderId = if (tx.parentFolderId == null && _uiState.value.isAutoOrganizeEnabled) {
-                    val path = SmartVaultOrganizer.suggestFolderPath(tx.fileName, tx.mimeType, tx.fileType, nowMs)
-                    ensureSmartFolderHierarchy(nextItems, path)
-                } else tx.parentFolderId
-
-                val localThumbUri = if (rawThumb != null && _uiState.value.dataSaverThumbnails) {
-                    val thumbFile = cacheManager.previewFileFor("thumb_$opaqueId", "thumb.jpg")
-                    runCatching { FileOutputStream(thumbFile).use { it.write(rawThumb) } }
-                    thumbFile.toURI().toString()
-                } else null
-
-                val newItem = VaultItem(
-                    id = opaqueId,
-                    name = tx.fileName,
-                    type = tx.fileType,
-                    parentFolderId = targetFolderId,
-                    sizeBytes = encResult.plaintextBytes,
-                    encryptedSizeBytes = encResult.encryptedBytes,
-                    mimeType = tx.mimeType,
-                    modifiedLabel = "Just now",
-                    modifiedEpochMs = nowMs,
-                    remoteThumbnailUrl = localThumbUri,
-                    durationLabel = duration,
-                    b2VersionsCount = 1,
-                    b2ObjectKey = opaqueObjectKey,
-                    b2ThumbnailKey = uploadedThumbKey,
-                    cloudProvider = targetProvider,
-                    smartCategory = category.name,
-                    contentSha256 = encResult.plaintextSha256Hex,
-                    isZeroKnowledgeEncrypted = true
-                )
-                nextItems.add(newItem)
-
-                _uiState.update { st ->
-                    st.copy(
-                        items = nextItems,
-                        transfers = st.transfers.map {
-                            if (it.id == transferId) {
-                                it.copy(
-                                    uploadedBytes = encResult.encryptedBytes,
-                                    totalBytes = encResult.encryptedBytes,
-                                    speedBytesPerSec = 0L,
-                                    status = UploadStatus.COMPLETED,
-                                    targetProviderLabel = targetProvider.shortName
-                                )
-                            } else it
-                        },
-                        snackbarMessage = "Encrypted & filed in ${category.shortBadge} (${targetProvider.shortName})"
-                    )
-                }
-                persistAndSyncIndex(nextItems)
-                refreshCacheAndLocalVaultStats()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -1379,32 +1597,43 @@ class SkyVaultViewModel(
             showMessage("Decrypting \"${item.name}\" on-device…")
             resolvePreviewCacheFile(item)
                 .onSuccess { decryptedFile ->
-                    withContext(Dispatchers.IO) {
-                        val cleanName = item.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "skyvault_file" }
-                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
-                            val values = android.content.ContentValues().apply {
-                                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, cleanName)
-                                put(android.provider.MediaStore.Downloads.MIME_TYPE, item.mimeType.ifBlank { "application/octet-stream" })
-                                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_DOWNLOADS}/SkyVault")
-                                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                    runCatching {
+                        withContext(Dispatchers.IO) {
+                            val cleanName = item.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").trimStart('.').ifBlank { "skyvault_file" }
+                            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                                val values = android.content.ContentValues().apply {
+                                    put(android.provider.MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                                    put(android.provider.MediaStore.Downloads.MIME_TYPE, item.mimeType.ifBlank { "application/octet-stream" })
+                                    put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_DOWNLOADS}/SkyVault")
+                                    put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                                }
+                                val resolver = appContext.contentResolver
+                                val outUri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                    ?: throw IllegalStateException("Unable to save to Downloads")
+                                try {
+                                    FileInputStream(decryptedFile).use { input ->
+                                        resolver.openOutputStream(outUri)?.use { out -> input.copyTo(out) }
+                                            ?: throw IllegalStateException("Unable to open Downloads output stream")
+                                    }
+                                    values.clear()
+                                    values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                                    resolver.update(outUri, values, null, null)
+                                } catch (e: Exception) {
+                                    resolver.delete(outUri, null, null)
+                                    throw e
+                                }
+                            } else {
+                                @Suppress("DEPRECATION")
+                                val dir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "SkyVault")
+                                dir.mkdirs()
+                                decryptedFile.copyTo(File(dir, cleanName), overwrite = true)
                             }
-                            val resolver = appContext.contentResolver
-                            val outUri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                                ?: throw IllegalStateException("Unable to save to Downloads")
-                            FileInputStream(decryptedFile).use { input ->
-                                resolver.openOutputStream(outUri)?.use { out -> input.copyTo(out) }
-                            }
-                            values.clear()
-                            values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
-                            resolver.update(outUri, values, null, null)
-                        } else {
-                            @Suppress("DEPRECATION")
-                            val dir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "SkyVault")
-                            dir.mkdirs()
-                            decryptedFile.copyTo(File(dir, cleanName), overwrite = true)
                         }
+                    }.onSuccess {
+                        showMessage("Saved decrypted copy to Downloads/SkyVault/${item.name}")
+                    }.onFailure { err ->
+                        showMessage(err.message ?: "Failed to write file to Downloads")
                     }
-                    showMessage("Saved decrypted copy to Downloads/SkyVault/${item.name}")
                 }
                 .onFailure { err ->
                     showMessage(err.message ?: "Decrypt & download failed")
@@ -1421,7 +1650,24 @@ class SkyVaultViewModel(
         if (!enabled) {
             _uiState.update { st -> st.copy(items = st.items.map { it.copy(remoteThumbnailUrl = null) }) }
         } else {
-            bootstrapVault()
+            rehydrateThumbnails()
+        }
+    }
+
+    private fun rehydrateThumbnails() {
+        viewModelScope.launch {
+            val dek = lockManager.getUnlockedDekCopy() ?: return@launch
+            try {
+                val hydrated = hydrateDecryptedThumbnails(
+                    _uiState.value.items,
+                    dek,
+                    _uiState.value.cloudAccounts,
+                    showThumbs = true
+                )
+                _uiState.update { it.copy(items = hydrated) }
+            } finally {
+                VaultCryptoEngine.zeroOut(dek)
+            }
         }
     }
 

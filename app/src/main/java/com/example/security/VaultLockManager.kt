@@ -164,22 +164,41 @@ class VaultLockManager(context: Context) {
     }
 
     fun changeMasterPassword(currentPassword: String, newPassword: String): Result<Unit> = runCatching {
+        val remSec = getRemainingLockoutSeconds()
+        if (remSec > 0L) {
+            throw IllegalStateException("Too many wrong attempts. Try again in ${remSec}s.")
+        }
         val bundle = loadKeyBundle()
             ?: throw IllegalStateException("Vault has not been initialized yet.")
-        val dek = VaultCryptoEngine.unlockWithPassword(bundle, currentPassword)
+        val dek = try {
+            VaultCryptoEngine.unlockWithPassword(bundle, currentPassword)
+        } catch (_: Exception) {
+            registerFailedAttempt()
+            throw IllegalArgumentException("Current Master Password is incorrect.")
+        }
         try {
             val updated = VaultCryptoEngine.rewrapWithNewPassword(bundle, dek, newPassword)
             saveKeyBundle(updated)
             setUnlockedDek(dek.copyOf())
+            resetLockout()
         } finally {
             VaultCryptoEngine.zeroOut(dek)
         }
     }
 
     fun resetPasswordWithRecoveryKey(recoveryKey: String, newPassword: String): Result<Unit> = runCatching {
+        val remSec = getRemainingLockoutSeconds()
+        if (remSec > 0L) {
+            throw IllegalStateException("Too many wrong attempts. Try again in ${remSec}s.")
+        }
         val bundle = loadKeyBundle()
             ?: throw IllegalStateException("Vault has not been initialized yet.")
-        val dek = VaultCryptoEngine.unlockWithRecoveryKey(bundle, recoveryKey)
+        val dek = try {
+            VaultCryptoEngine.unlockWithRecoveryKey(bundle, recoveryKey)
+        } catch (_: Exception) {
+            registerFailedAttempt()
+            throw IllegalArgumentException("Invalid Recovery Key. Check all 24 characters and try again.")
+        }
         try {
             val updated = VaultCryptoEngine.rewrapWithNewPassword(bundle, dek, newPassword)
             saveKeyBundle(updated)
@@ -228,10 +247,11 @@ class VaultLockManager(context: Context) {
         val encrypted = authenticatedCipher.doFinal(dek)
         val iv = authenticatedCipher.iv
         val encoded = "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(encrypted, Base64.NO_WRAP)}"
-        prefs.edit()
+        val committed = prefs.edit()
             .putString(KEY_BIOMETRIC_DEK_BLOB, encoded)
             .putBoolean(KEY_BIOMETRIC_ENABLED, true)
-            .apply()
+            .commit()
+        if (!committed) throw IllegalStateException("Unable to persist biometric wrapper.")
     }
 
     fun unlockWithAuthenticatedBiometricCipher(authenticatedCipher: Cipher): Result<Unit> = runCatching {
@@ -241,22 +261,27 @@ class VaultLockManager(context: Context) {
         if (parts.size != 2) throw IllegalStateException("Biometric data corrupted.")
         val cipherBytes = Base64.decode(parts[1], Base64.NO_WRAP)
         val dek = authenticatedCipher.doFinal(cipherBytes)
-        val bundle = loadKeyBundle() ?: throw IllegalStateException("Vault bundle missing.")
-        val fp = VaultCryptoEngine.sha256Hex(dek).take(16)
-        if (!fp.equals(bundle.keyFingerprint, ignoreCase = true)) {
-            VaultCryptoEngine.zeroOut(dek)
-            disableBiometricUnlock()
-            throw SecurityException("Biometric key mismatch. Use Master Password.")
+        var handedOff = false
+        try {
+            val bundle = loadKeyBundle() ?: throw IllegalStateException("Vault bundle missing.")
+            val fp = VaultCryptoEngine.sha256Hex(dek).take(16)
+            if (!fp.equals(bundle.keyFingerprint, ignoreCase = true)) {
+                disableBiometricUnlock()
+                throw SecurityException("Biometric key mismatch. Use Master Password.")
+            }
+            setUnlockedDek(dek)
+            handedOff = true
+            resetLockout()
+        } finally {
+            if (!handedOff) VaultCryptoEngine.zeroOut(dek)
         }
-        setUnlockedDek(dek)
-        resetLockout()
     }
 
     fun disableBiometricUnlock() {
         prefs.edit()
             .remove(KEY_BIOMETRIC_DEK_BLOB)
             .putBoolean(KEY_BIOMETRIC_ENABLED, false)
-            .apply()
+            .commit()
         runCatching {
             val ks = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
             if (ks.containsAlias(BIOMETRIC_KEY_ALIAS)) ks.deleteEntry(BIOMETRIC_KEY_ALIAS)
@@ -298,24 +323,29 @@ class VaultLockManager(context: Context) {
         synchronized(this) {
             unlockedDek?.let { Arrays.fill(it, 0.toByte()) }
             unlockedDek = newDek
+            backgroundedAtElapsedMs = 0L
         }
     }
 
     private fun registerFailedAttempt() {
-        val fails = prefs.getInt(KEY_FAILED_ATTEMPTS, 0) + 1
-        val cooldown = LockoutPolicy.cooldownDurationMs(fails)
-        val editor = prefs.edit().putInt(KEY_FAILED_ATTEMPTS, fails)
-        if (cooldown > 0L) {
-            editor.putLong(KEY_LOCKOUT_UNTIL_ELAPSED, SystemClock.elapsedRealtime() + cooldown)
+        synchronized(this) {
+            val fails = prefs.getInt(KEY_FAILED_ATTEMPTS, 0) + 1
+            val cooldown = LockoutPolicy.cooldownDurationMs(fails)
+            val editor = prefs.edit().putInt(KEY_FAILED_ATTEMPTS, fails)
+            if (cooldown > 0L) {
+                editor.putLong(KEY_LOCKOUT_UNTIL_ELAPSED, SystemClock.elapsedRealtime() + cooldown)
+            }
+            editor.commit()
         }
-        editor.apply()
     }
 
     private fun resetLockout() {
-        prefs.edit()
-            .putInt(KEY_FAILED_ATTEMPTS, 0)
-            .putLong(KEY_LOCKOUT_UNTIL_ELAPSED, 0L)
-            .apply()
+        synchronized(this) {
+            prefs.edit()
+                .putInt(KEY_FAILED_ATTEMPTS, 0)
+                .putLong(KEY_LOCKOUT_UNTIL_ELAPSED, 0L)
+                .commit()
+        }
     }
 
     private fun saveKeyBundle(bundle: VaultCryptoEngine.KeyBundle) {
@@ -328,7 +358,8 @@ class VaultLockManager(context: Context) {
             put("wrappedDekByRecoveryBase64", bundle.wrappedDekByRecoveryBase64)
             put("keyFingerprint", bundle.keyFingerprint)
         }
-        prefs.edit().putString(KEY_BUNDLE_JSON, json.toString()).apply()
+        val ok = prefs.edit().putString(KEY_BUNDLE_JSON, json.toString()).commit()
+        if (!ok) throw IllegalStateException("Failed to persist vault key bundle.")
     }
 
     private fun loadKeyBundle(): VaultCryptoEngine.KeyBundle? {

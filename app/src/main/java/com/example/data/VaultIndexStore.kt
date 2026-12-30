@@ -14,37 +14,55 @@ import java.io.FileOutputStream
 
 /**
  * Persists the entire SkyVault file & folder directory (real filenames, folders, smart categories,
- * favourites, Trash state, duplicate SHA-256 hashes, and exact cloud provider mapping) as a
- * single zero-knowledge AES-256-GCM encrypted blob (`index_v2.enc`).
+ * favourites, Trash state, deletion tombstones, duplicate SHA-256 hashes, and exact cloud provider mapping)
+ * as a single zero-knowledge AES-256-GCM encrypted blob (`index_v2.enc`).
  *
  * Neither local disk inspection nor cloud storage providers (Oracle, Backblaze, Cloudflare)
  * can read file names, folder names, extensions, or structure without the user's DEK.
  */
+data class VaultIndexManifest(
+    val items: List<VaultItem>,
+    val deletedIds: Map<String, Long> = emptyMap(),
+    val updatedAtMs: Long = System.currentTimeMillis()
+)
+
+data class VaultIndexMergeResult(
+    val merged: VaultIndexManifest,
+    val remoteChangesApplied: Int
+)
+
 class VaultIndexStore(context: Context) {
 
     private val metaDir = File(context.applicationContext.filesDir, META_DIR).apply { mkdirs() }
     private val indexFile = File(metaDir, INDEX_FILE_NAME)
 
-    suspend fun loadLocalIndex(dek: ByteArray): Result<List<VaultItem>> = withContext(Dispatchers.IO) {
+    suspend fun loadLocalIndex(dek: ByteArray): Result<List<VaultItem>> =
+        loadLocalManifest(dek).map { it.items }
+
+    suspend fun loadLocalManifest(dek: ByteArray): Result<VaultIndexManifest> = withContext(Dispatchers.IO) {
         runCatching {
             if (!indexFile.exists() || indexFile.length() == 0L) {
-                return@runCatching emptyList()
+                return@runCatching VaultIndexManifest(items = emptyList())
             }
             val encrypted = FileInputStream(indexFile).use { it.readBytes() }
-            decryptIndexBlob(dek, encrypted)
+            decryptIndexManifest(dek, encrypted)
         }
     }
 
-    suspend fun saveLocalIndex(dek: ByteArray, items: List<VaultItem>): Result<ByteArray> = withContext(Dispatchers.IO) {
+    suspend fun saveLocalIndex(
+        dek: ByteArray,
+        items: List<VaultItem>,
+        deletedIds: Map<String, Long> = emptyMap()
+    ): Result<ByteArray> = withContext(Dispatchers.IO) {
         runCatching {
             metaDir.mkdirs()
-            val encrypted = encryptIndexBlob(dek, items)
+            val encrypted = encryptIndexBlob(dek, items, deletedIds)
             val tmp = File(metaDir, "$INDEX_FILE_NAME.tmp")
             FileOutputStream(tmp).use { out ->
                 out.write(encrypted)
                 out.flush()
+                runCatching { out.fd.sync() }
             }
-            if (indexFile.exists()) indexFile.delete()
             if (!tmp.renameTo(indexFile)) {
                 tmp.copyTo(indexFile, overwrite = true)
                 tmp.delete()
@@ -63,9 +81,79 @@ class VaultIndexStore(context: Context) {
         const val META_DIR = "skyvault_encrypted_meta_v2"
         const val INDEX_FILE_NAME = "index_v2.enc"
         const val CLOUD_INDEX_OBJECT_KEY = "vault/v2/index.enc"
+        const val TOMBSTONE_RETENTION_MS = 90L * 86_400_000L
+        const val MAX_TOMBSTONES = 2_000
         private val INDEX_AAD = "skyvault_index_manifest_v2".toByteArray(Charsets.UTF_8)
 
-        fun encryptIndexBlob(dek: ByteArray, items: List<VaultItem>): ByteArray {
+        fun pruneTombstones(
+            deletedIds: Map<String, Long>,
+            nowMs: Long = System.currentTimeMillis()
+        ): Map<String, Long> {
+            val cutoff = nowMs - TOMBSTONE_RETENTION_MS
+            return deletedIds.entries
+                .filter { it.value >= cutoff }
+                .sortedByDescending { it.value }
+                .take(MAX_TOMBSTONES)
+                .associate { it.key to it.value }
+        }
+
+        /**
+         * Merges local and remote manifests using encrypted deletion tombstones so items deleted
+         * offline are never resurrected by stale remote snapshots.
+         */
+        fun mergeIndexManifests(
+            local: VaultIndexManifest,
+            remote: VaultIndexManifest,
+            nowMs: Long = System.currentTimeMillis()
+        ): VaultIndexMergeResult {
+            val mergedTombstones = linkedMapOf<String, Long>()
+            local.deletedIds.forEach { (id, ts) -> mergedTombstones[id] = ts }
+            remote.deletedIds.forEach { (id, ts) ->
+                val cur = mergedTombstones[id]
+                if (cur == null || ts > cur) mergedTombstones[id] = ts
+            }
+            val prunedTombstones = pruneTombstones(mergedTombstones, nowMs)
+
+            val byId = linkedMapOf<String, VaultItem>()
+            var changedCount = 0
+
+            local.items.forEach { item ->
+                val deletedAt = prunedTombstones[item.id]
+                if (deletedAt != null && deletedAt >= item.modifiedEpochMs) {
+                    changedCount++
+                } else {
+                    byId[item.id] = item
+                }
+            }
+
+            remote.items.forEach { rItem ->
+                val deletedAt = prunedTombstones[rItem.id]
+                if (deletedAt != null && deletedAt >= rItem.modifiedEpochMs) {
+                    return@forEach
+                }
+                val existing = byId[rItem.id]
+                if (existing == null || rItem.modifiedEpochMs > existing.modifiedEpochMs) {
+                    byId[rItem.id] = rItem
+                    changedCount++
+                }
+            }
+
+            return VaultIndexMergeResult(
+                merged = VaultIndexManifest(
+                    items = byId.values.toList(),
+                    deletedIds = prunedTombstones,
+                    updatedAtMs = maxOf(local.updatedAtMs, remote.updatedAtMs, nowMs)
+                ),
+                remoteChangesApplied = changedCount
+            )
+        }
+
+        fun encryptIndexBlob(
+            dek: ByteArray,
+            items: List<VaultItem>,
+            deletedIds: Map<String, Long> = emptyMap(),
+            nowMs: Long = System.currentTimeMillis()
+        ): ByteArray {
             val arr = JSONArray()
             items.forEach { item ->
                 arr.put(
@@ -93,17 +181,33 @@ class VaultIndexStore(context: Context) {
                     }
                 )
             }
+            val tombstonesObj = JSONObject()
+            pruneTombstones(deletedIds, nowMs).forEach { (id, ts) ->
+                tombstonesObj.put(id, ts)
+            }
             val payload = JSONObject().apply {
                 put("schema", 2)
-                put("updatedAtMs", System.currentTimeMillis())
+                put("updatedAtMs", nowMs)
                 put("items", arr)
+                put("deletedIds", tombstonesObj)
             }.toString().toByteArray(Charsets.UTF_8)
-            return VaultCryptoEngine.encryptBytes(dek, payload, INDEX_AAD)
+            return try {
+                VaultCryptoEngine.encryptBytes(dek, payload, INDEX_AAD)
+            } finally {
+                VaultCryptoEngine.zeroOut(payload)
+            }
         }
 
-        fun decryptIndexBlob(dek: ByteArray, encrypted: ByteArray): List<VaultItem> {
+        fun decryptIndexBlob(dek: ByteArray, encrypted: ByteArray): List<VaultItem> =
+            decryptIndexManifest(dek, encrypted).items
+
+        fun decryptIndexManifest(dek: ByteArray, encrypted: ByteArray): VaultIndexManifest {
             val plain = VaultCryptoEngine.decryptBytes(dek, encrypted, INDEX_AAD)
-            val root = JSONObject(String(plain, Charsets.UTF_8))
+            val root = try {
+                JSONObject(String(plain, Charsets.UTF_8))
+            } finally {
+                VaultCryptoEngine.zeroOut(plain)
+            }
             val arr = root.optJSONArray("items") ?: JSONArray()
             val out = ArrayList<VaultItem>(arr.length())
             val nowMs = System.currentTimeMillis()
@@ -148,7 +252,23 @@ class VaultIndexStore(context: Context) {
                     )
                 )
             }
-            return out
+
+            val deletedMap = linkedMapOf<String, Long>()
+            val deletedObj = root.optJSONObject("deletedIds")
+            if (deletedObj != null) {
+                val keys = deletedObj.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val ts = deletedObj.optLong(key, 0L)
+                    if (ts > 0L) deletedMap[key] = ts
+                }
+            }
+
+            return VaultIndexManifest(
+                items = out,
+                deletedIds = pruneTombstones(deletedMap, nowMs),
+                updatedAtMs = root.optLong("updatedAtMs", nowMs)
+            )
         }
 
         private fun formatRelDate(epochMs: Long): String {

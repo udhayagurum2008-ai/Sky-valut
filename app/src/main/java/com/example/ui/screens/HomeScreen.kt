@@ -308,6 +308,9 @@ fun HomeScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            val safeLimit = summary.limitBytes.toFloat()
+                            fun catFraction(bytes: Long): Float =
+                                if (bytes <= 0L || safeLimit <= 0f) 0f else (bytes.toFloat() / safeLimit).coerceIn(0.04f, 1f)
                             StaggeredEntrance(index = 1, modifier = Modifier.weight(1f)) {
                                 CategoryGlassCard(
                                     title = stringResource(id = R.string.cat_photos),
@@ -315,7 +318,7 @@ fun HomeScreen(
                                     sizeText = VaultFormatters.formatSize(summary.photosBytes),
                                     accent = colors.photoAccent,
                                     icon = Icons.Rounded.Image,
-                                    fraction = (summary.photosBytes.toFloat() / summary.limitBytes.toFloat()).coerceIn(0.05f, 1f),
+                                    fraction = catFraction(summary.photosBytes),
                                     onClick = { onCategoryClick(FileFilter.PHOTOS) },
                                     modifier = Modifier.testTag("category_card_photos")
                                 )
@@ -327,7 +330,7 @@ fun HomeScreen(
                                     sizeText = VaultFormatters.formatSize(summary.videosBytes),
                                     accent = colors.videoAccent,
                                     icon = Icons.Rounded.Videocam,
-                                    fraction = (summary.videosBytes.toFloat() / summary.limitBytes.toFloat()).coerceIn(0.05f, 1f),
+                                    fraction = catFraction(summary.videosBytes),
                                     onClick = { onCategoryClick(FileFilter.VIDEOS) },
                                     modifier = Modifier.testTag("category_card_videos")
                                 )
@@ -337,6 +340,9 @@ fun HomeScreen(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
+                            val safeLimit = summary.limitBytes.toFloat()
+                            fun catFraction(bytes: Long): Float =
+                                if (bytes <= 0L || safeLimit <= 0f) 0f else (bytes.toFloat() / safeLimit).coerceIn(0.04f, 1f)
                             StaggeredEntrance(index = 3, modifier = Modifier.weight(1f)) {
                                 CategoryGlassCard(
                                     title = stringResource(id = R.string.cat_documents),
@@ -344,7 +350,7 @@ fun HomeScreen(
                                     sizeText = VaultFormatters.formatSize(summary.documentsBytes),
                                     accent = colors.documentAccent,
                                     icon = Icons.Rounded.Description,
-                                    fraction = (summary.documentsBytes.toFloat() / summary.limitBytes.toFloat()).coerceIn(0.05f, 1f),
+                                    fraction = catFraction(summary.documentsBytes),
                                     onClick = { onCategoryClick(FileFilter.DOCUMENTS) },
                                     modifier = Modifier.testTag("category_card_documents")
                                 )
@@ -356,7 +362,7 @@ fun HomeScreen(
                                     sizeText = VaultFormatters.formatSize(summary.audioBytes),
                                     accent = colors.audioAccent,
                                     icon = Icons.Rounded.AudioFile,
-                                    fraction = (summary.audioBytes.toFloat() / summary.limitBytes.toFloat()).coerceIn(0.05f, 1f),
+                                    fraction = catFraction(summary.audioBytes),
                                     onClick = { onCategoryClick(FileFilter.AUDIO) },
                                     modifier = Modifier.testTag("category_card_audio")
                                 )

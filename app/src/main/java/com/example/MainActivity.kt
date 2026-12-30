@@ -71,6 +71,9 @@ import com.example.ui.theme.ThemeMode
 import com.example.viewmodel.SkyVaultUiState
 import com.example.viewmodel.SkyVaultViewModel
 
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+
 class MainActivity : FragmentActivity() {
 
     lateinit var lockManager: VaultLockManager
@@ -79,12 +82,24 @@ class MainActivity : FragmentActivity() {
         private set
 
     private var lockStateVersion = mutableIntStateOf(0)
-    private var suppressNextAutoLock = false
+    private var suppressAutoLockUntilElapsedMs = 0L
+    private var pendingRecoveryKeyState = mutableStateOf<String?>(null)
+
+    private class RetainedVaultState(val pendingRecoveryKey: String?)
+
+    override fun onRetainCustomNonConfigurationInstance(): Any? {
+        val key = pendingRecoveryKeyState.value
+        return if (key != null) RetainedVaultState(key) else null
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         lockManager = VaultLockManager(applicationContext)
         cacheManager = VaultCacheManager(applicationContext)
+        val retained = lastCustomNonConfigurationInstance as? RetainedVaultState
+        if (retained?.pendingRecoveryKey != null && lockManager.isUnlocked()) {
+            pendingRecoveryKeyState.value = retained.pendingRecoveryKey
+        }
         applyFlagSecure(lockManager.isFlagSecureEnabled())
 
         enableEdgeToEdge()
@@ -94,19 +109,25 @@ class MainActivity : FragmentActivity() {
                 lockManager = lockManager,
                 cacheManager = cacheManager,
                 lockStateTick = lockStateVersion.intValue,
+                pendingRecoveryKey = pendingRecoveryKeyState.value,
+                onSetPendingRecoveryKey = { pendingRecoveryKeyState.value = it },
                 onLockStateChanged = { lockStateVersion.intValue++ },
                 onApplyFlagSecure = ::applyFlagSecure,
-                onSuppressNextAutoLock = { suppressNextAutoLock = true }
+                onSuppressNextAutoLock = {
+                    suppressAutoLockUntilElapsedMs = android.os.SystemClock.elapsedRealtime() + 60_000L
+                }
             )
         }
     }
 
     override fun onStop() {
         super.onStop()
-        if (!suppressNextAutoLock && !isChangingConfigurations) {
+        val now = android.os.SystemClock.elapsedRealtime()
+        val suppressed = now < suppressAutoLockUntilElapsedMs
+        if (!suppressed && !isChangingConfigurations) {
             lockManager.recordAppBackgrounded()
         }
-        suppressNextAutoLock = false
+        suppressAutoLockUntilElapsedMs = 0L
     }
 
     override fun onStart() {
@@ -129,6 +150,7 @@ class MainActivity : FragmentActivity() {
     }
 
     fun lockVaultAndWipe() {
+        pendingRecoveryKeyState.value = null
         lockManager.lock()
         cacheManager.wipeDecryptedTempFilesSync()
         lockStateVersion.intValue++
@@ -223,6 +245,8 @@ fun SkyVaultRoot(
     lockManager: VaultLockManager,
     cacheManager: VaultCacheManager,
     lockStateTick: Int,
+    pendingRecoveryKey: String?,
+    onSetPendingRecoveryKey: (String?) -> Unit,
     onLockStateChanged: () -> Unit,
     onApplyFlagSecure: (Boolean) -> Unit,
     onSuppressNextAutoLock: () -> Unit
@@ -238,12 +262,11 @@ fun SkyVaultRoot(
         }.getOrDefault(false)
     }
 
-    var splashCompleted by remember { mutableStateOf(false) }
-    var awaitingRecoveryConfirmation by remember { mutableStateOf(false) }
+    var splashCompleted by remember { mutableStateOf(pendingRecoveryKey != null) }
 
     val isConfigured = remember(lockStateTick) { lockManager.isVaultConfigured() }
-    val isUnlocked = remember(lockStateTick, awaitingRecoveryConfirmation) {
-        lockManager.isUnlocked() && !awaitingRecoveryConfirmation
+    val isUnlocked = remember(lockStateTick, pendingRecoveryKey) {
+        lockManager.isUnlocked() && pendingRecoveryKey == null
     }
 
     if (!splashCompleted) {
@@ -260,22 +283,25 @@ fun SkyVaultRoot(
                 isBiometricEnabled = lockManager.isBiometricEnabled(),
                 keyFingerprint = lockManager.keyFingerprint(),
                 lockoutSecondsProvider = lockManager::getRemainingLockoutSeconds,
+                pendingRecoveryKey = pendingRecoveryKey,
                 onSetupVault = { password ->
-                    val res = lockManager.setupVault(password)
-                    if (res.isSuccess) awaitingRecoveryConfirmation = true
+                    val res = withContext(Dispatchers.Default) { lockManager.setupVault(password) }
+                    res.onSuccess { recKey -> onSetPendingRecoveryKey(recKey) }
                     res
                 },
                 onConfirmSetupDone = {
-                    awaitingRecoveryConfirmation = false
+                    onSetPendingRecoveryKey(null)
                     onLockStateChanged()
                 },
                 onUnlockPassword = { password ->
-                    val res = lockManager.unlockWithPassword(password)
+                    val res = withContext(Dispatchers.Default) { lockManager.unlockWithPassword(password) }
                     if (res.isSuccess) onLockStateChanged()
                     res
                 },
                 onUnlockRecoveryAndReset = { recKey, newPw ->
-                    val res = lockManager.resetPasswordWithRecoveryKey(recKey, newPw)
+                    val res = withContext(Dispatchers.Default) {
+                        lockManager.resetPasswordWithRecoveryKey(recKey, newPw)
+                    }
                     if (res.isSuccess) onLockStateChanged()
                     res
                 },
@@ -380,6 +406,7 @@ private fun AuthenticatedSkyVaultShell(
                                     poolStatuses = state.poolStatuses,
                                     connectionTestResult = state.b2ConnectionTestResult,
                                     isTestingConnection = state.isTestingB2Connection,
+                                    testingProvider = state.testingCloudProvider,
                                     onBack = viewModel::navigateBackFromSecondary,
                                     onTestConnection = viewModel::testCloudConnection,
                                     onSaveAccount = viewModel::saveCloudAccount,
@@ -433,7 +460,9 @@ private fun AuthenticatedSkyVaultShell(
                                     },
                                     onSelectAutoLockTimeout = viewModel::setAutoLockTimeout,
                                     onChangePassword = { curr, next ->
-                                        val res = lockManager.changeMasterPassword(curr, next)
+                                        val res = withContext(Dispatchers.Default) {
+                                            lockManager.changeMasterPassword(curr, next)
+                                        }
                                         if (res.isSuccess) viewModel.showMessage("Master Password updated (zero re-upload)")
                                         res
                                     },
@@ -523,10 +552,7 @@ private fun AuthenticatedSkyVaultShell(
                                         selectedTab = targetScreen.tab,
                                         activeUploadCount = state.activeUploadCount,
                                         onSelectTab = viewModel::selectTab,
-                                        onOpenUpload = {
-                                            onSuppressNextAutoLock()
-                                            viewModel.setUploadSheetVisible(true)
-                                        }
+                                        onOpenUpload = { viewModel.setUploadSheetVisible(true) }
                                     )
                                     Scaffold(
                                         containerColor = Color.Transparent,
@@ -557,10 +583,7 @@ private fun AuthenticatedSkyVaultShell(
                                             selectedTab = targetScreen.tab,
                                             activeUploadCount = state.activeUploadCount,
                                             onSelectTab = viewModel::selectTab,
-                                            onOpenUpload = {
-                                                onSuppressNextAutoLock()
-                                                viewModel.setUploadSheetVisible(true)
-                                            }
+                                            onOpenUpload = { viewModel.setUploadSheetVisible(true) }
                                         )
                                     }
                                 ) { innerPadding ->
@@ -586,7 +609,6 @@ private fun AuthenticatedSkyVaultShell(
                                 isB2ServerConnected = state.isB2Connected,
                                 onDismiss = { viewModel.setUploadSheetVisible(false) },
                                 onEnqueuePickedFile = { name, mime, size, uri ->
-                                    onSuppressNextAutoLock()
                                     viewModel.enqueuePickedFile(name, mime, size, uri)
                                 },
                                 onPause = viewModel::pauseTransfer,

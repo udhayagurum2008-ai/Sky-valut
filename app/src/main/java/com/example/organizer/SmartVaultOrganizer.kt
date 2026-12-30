@@ -54,9 +54,9 @@ object SmartVaultOrganizer {
     const val LARGE_FILE_THRESHOLD_BYTES: Long = 25L * 1024L * 1024L // 25 MB
 
     private val idKeywords = listOf(
-        "aadhaar", "aadhar", "uidai", "pan_card", "pancard", "pan ", "passport", "visa",
+        "aadhaar", "aadhar", "uidai", "pan_card", "pancard", "pan", "passport", "visa",
         "license", "licence", "driving", "voter", "epic", "birth_cert", "certificate",
-        "marksheet", "degree", "diploma", "resume", "cv_", "curriculum", "contract",
+        "marksheet", "degree", "diploma", "resume", "cv", "curriculum", "contract",
         "agreement", "deed", "kyc", "insurance", "policy"
     )
 
@@ -212,10 +212,12 @@ object SmartVaultOrganizer {
     }
 
     private fun containsKeyword(lowerName: String, keywords: List<String>): Boolean {
-        val normalized = lowerName.replace('-', ' ').replace('_', ' ')
+        val normalized = lowerName.replace('-', ' ').replace('_', ' ').replace('.', ' ')
         return keywords.any { kw ->
             val cleanKw = kw.replace('-', ' ').replace('_', ' ').trim()
-            lowerName.contains(kw) || (cleanKw.length >= 3 && Regex("""\b${Regex.escape(cleanKw)}\b""").containsMatchIn(normalized))
+            if (cleanKw.isEmpty()) return@any false
+            val boundaryRegex = Regex("(?<![a-z0-9])${Regex.escape(cleanKw)}(?![a-z0-9])")
+            boundaryRegex.containsMatchIn(normalized) || boundaryRegex.containsMatchIn(lowerName)
         }
     }
 

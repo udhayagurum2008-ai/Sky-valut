@@ -21,6 +21,15 @@ class SmartVaultOrganizerTest {
         assertEquals(SmartCategory.VIDEOS, SmartVaultOrganizer.classify("Trip_Clip.mp4", "video/mp4"))
         assertEquals(SmartCategory.AUDIO_NOTES, SmartVaultOrganizer.classify("voice_memo.m4a", "audio/mp4"))
         assertEquals(SmartCategory.ARCHIVES_APPS, SmartVaultOrganizer.classify("Backup.zip", "application/zip"))
+        // Regression tests for substring false positives
+        assertEquals(SmartCategory.WORK_STUDY, SmartVaultOrganizer.classify("japan trip.pdf", "application/pdf"))
+        assertEquals(SmartCategory.WORK_STUDY, SmartVaultOrganizer.classify("syntax_notes.pdf", "application/pdf"))
+        assertEquals(SmartCategory.WORK_STUDY, SmartVaultOrganizer.classify("parent_meeting.pdf", "application/pdf"))
+        assertEquals(SmartCategory.WORK_STUDY, SmartVaultOrganizer.classify("advisor_guide.pdf", "application/pdf"))
+        assertEquals(SmartCategory.VIDEOS, SmartVaultOrganizer.classify("epic_vacation.mp4", "video/mp4"))
+        assertEquals(SmartCategory.IDS_DOCS, SmartVaultOrganizer.classify("pan_card.pdf", "application/pdf"))
+        assertEquals(SmartCategory.BILLS_RECEIPTS, SmartVaultOrganizer.classify("tax_return.pdf", "application/pdf"))
+        assertEquals(SmartCategory.BILLS_RECEIPTS, SmartVaultOrganizer.classify("rent_receipt.pdf", "application/pdf"))
     }
 
     @Test

@@ -86,6 +86,7 @@ fun CloudAccountScreen(
     poolStatuses: List<ProviderPoolStatus>,
     connectionTestResult: B2ConnectionTestResult?,
     isTestingConnection: Boolean,
+    testingProvider: CloudProvider? = null,
     onBack: () -> Unit,
     onTestConnection: (CloudAccountConfig) -> Unit,
     onSaveAccount: (CloudAccountConfig) -> Unit,
@@ -97,12 +98,16 @@ fun CloudAccountScreen(
 
     var selectedProvider by remember { mutableStateOf(CloudProvider.ORACLE_OCI) }
     val existing = cloudAccounts[selectedProvider]
+    val activeTestResult = poolStatuses.firstOrNull { it.provider == selectedProvider }
+        ?.takeIf { it.lastTestStatus != B2ConnectionStatus.IDLE || !it.lastTestMessage.isNullOrBlank() }
+        ?.let { B2ConnectionTestResult(it.lastTestStatus, it.lastTestMessage.orEmpty()) }
+        ?: connectionTestResult?.takeIf { testingProvider == selectedProvider }
 
-    var keyId by remember(selectedProvider, existing) { mutableStateOf(existing?.keyId.orEmpty()) }
-    var secretKey by remember(selectedProvider, existing) { mutableStateOf(existing?.secretKey.orEmpty()) }
-    var bucketName by remember(selectedProvider, existing) { mutableStateOf(existing?.bucketName.orEmpty()) }
-    var endpointUrl by remember(selectedProvider, existing) { mutableStateOf(existing?.endpointUrl.orEmpty()) }
-    var regionOverride by remember(selectedProvider, existing) { mutableStateOf(existing?.regionOverride.orEmpty()) }
+    var keyId by remember(selectedProvider, existing?.keyId) { mutableStateOf(existing?.keyId.orEmpty()) }
+    var secretKey by remember(selectedProvider, existing?.secretKey) { mutableStateOf(existing?.secretKey.orEmpty()) }
+    var bucketName by remember(selectedProvider, existing?.bucketName) { mutableStateOf(existing?.bucketName.orEmpty()) }
+    var endpointUrl by remember(selectedProvider, existing?.endpointUrl) { mutableStateOf(existing?.endpointUrl.orEmpty()) }
+    var regionOverride by remember(selectedProvider, existing?.regionOverride) { mutableStateOf(existing?.regionOverride.orEmpty()) }
     var showSecret by remember { mutableStateOf(false) }
     var confirmRemove by remember { mutableStateOf(false) }
 
@@ -197,7 +202,7 @@ fun CloudAccountScreen(
                                 .clip(CircleShape)
                         )
                         Text(
-                            "Option 2 combines Oracle Cloud (20 GB free, 19 GB safe cap) + Backblaze B2 (10 GB free, 9.5 GB cap) + Cloudflare R2 (10 GB free, 9.5 GB cap). Uploads auto-route to the bucket with the most safe headroom.",
+                            "Combines Oracle Cloud (20 GB free, 19 GB safe cap) + Backblaze B2 (10 GB free, 9.5 GB cap) + Cloudflare R2 (10 GB free, 9.5 GB cap). Uploads auto-route to the bucket with the most safe headroom.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.mutedText
                         )
@@ -250,7 +255,7 @@ fun CloudAccountScreen(
                                 width = if (isSel) 1.5.dp else 1.dp,
                                 color = if (isSel) VaultCyan else colors.glassBorder
                             ),
-                            modifier = Modifier.clickable { selectedProvider = provider }
+                            modifier = Modifier.clickable(enabled = !isTestingConnection) { selectedProvider = provider }
                         ) {
                             Row(
                                 modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
@@ -400,8 +405,8 @@ fun CloudAccountScreen(
                             modifier = Modifier.fillMaxWidth()
                         )
 
-                        if (isTestingConnection || connectionTestResult != null) {
-                            val status = if (isTestingConnection) B2ConnectionStatus.TESTING else (connectionTestResult?.status ?: B2ConnectionStatus.IDLE)
+                        if (isTestingConnection || activeTestResult != null) {
+                            val status = if (isTestingConnection) B2ConnectionStatus.TESTING else (activeTestResult?.status ?: B2ConnectionStatus.IDLE)
                             val sColor = when (status) {
                                 B2ConnectionStatus.CONNECTED -> colors.success
                                 B2ConnectionStatus.TESTING -> VaultCyan
@@ -429,7 +434,7 @@ fun CloudAccountScreen(
                                     }
                                     Spacer(modifier = Modifier.width(10.dp))
                                     Text(
-                                        text = if (isTestingConnection) "Testing ${selectedProvider.shortName}…" else connectionTestResult?.message.orEmpty(),
+                                        text = if (isTestingConnection) "Testing ${(testingProvider ?: selectedProvider).shortName}…" else activeTestResult?.message.orEmpty(),
                                         style = MaterialTheme.typography.bodySmall,
                                         color = MaterialTheme.colorScheme.onSurface
                                     )

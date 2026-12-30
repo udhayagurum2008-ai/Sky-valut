@@ -22,6 +22,7 @@ class LocalEncryptedVaultStore(context: Context) {
         rootDir.mkdirs()
         val safeName = opaqueObjectKey.substringAfterLast('/')
             .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trimStart('.')
             .take(120)
             .ifBlank { "blob.enc" }
         val target = File(rootDir, safeName)
@@ -31,9 +32,36 @@ class LocalEncryptedVaultStore(context: Context) {
 
     suspend fun saveEncryptedBytes(opaqueKey: String, bytes: ByteArray): File = withContext(Dispatchers.IO) {
         val target = encryptedFileFor(opaqueKey)
-        FileOutputStream(target).use { out ->
-            out.write(bytes)
-            out.flush()
+        val tmp = File(rootDir, "${target.name}.tmp")
+        assertContained(tmp)
+        try {
+            FileOutputStream(tmp).use { out ->
+                out.write(bytes)
+                out.flush()
+                runCatching { out.fd.sync() }
+            }
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
+        }
+        target
+    }
+
+    suspend fun importEncryptedFile(opaqueKey: String, sourceFile: File): File = withContext(Dispatchers.IO) {
+        val target = encryptedFileFor(opaqueKey)
+        val tmp = File(rootDir, "${target.name}.tmp")
+        assertContained(tmp)
+        try {
+            sourceFile.copyTo(tmp, overwrite = true)
+            if (!tmp.renameTo(target)) {
+                tmp.copyTo(target, overwrite = true)
+                tmp.delete()
+            }
+        } finally {
+            if (tmp.exists()) runCatching { tmp.delete() }
         }
         target
     }
@@ -58,7 +86,7 @@ class LocalEncryptedVaultStore(context: Context) {
 
     suspend fun totalEncryptedBytes(): Long = withContext(Dispatchers.IO) {
         if (!rootDir.exists()) return@withContext 0L
-        rootDir.listFiles()?.filter { it.isFile }?.sumOf { it.length() } ?: 0L
+        rootDir.listFiles()?.filter { it.isFile && !it.name.endsWith(".tmp") }?.sumOf { it.length() } ?: 0L
     }
 
     private fun assertContained(file: File) {

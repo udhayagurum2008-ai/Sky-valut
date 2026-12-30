@@ -141,7 +141,8 @@ class VaultCloudPoolStore(context: Context) {
         val iv = cipher.iv
         val encrypted = cipher.doFinal(array.toString().toByteArray(Charsets.UTF_8))
         val encoded = "${Base64.encodeToString(iv, Base64.NO_WRAP)}:${Base64.encodeToString(encrypted, Base64.NO_WRAP)}"
-        prefs.edit().putString(KEY_POOL_PAYLOAD, encoded).apply()
+        val committed = prefs.edit().putString(KEY_POOL_PAYLOAD, encoded).commit()
+        if (!committed) throw IllegalStateException("Failed to save encrypted cloud credentials.")
     }
 
     private fun getOrCreateSecretKey(): SecretKey {

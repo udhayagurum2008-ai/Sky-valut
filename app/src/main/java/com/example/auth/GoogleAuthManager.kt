@@ -313,7 +313,7 @@ object GoogleAuthManager {
         ) {
             return GoogleSignInError(
                 title = "Google Sign-In configuration error (DEVELOPER_ERROR)",
-                message = "This APK's signing SHA-1 fingerprint is not registered in Firebase Console or Google Sign-In is disabled. Register your debug/release SHA-1 under Firebase Console → Project Settings → Your Apps → com.aistudio.skyvault.kqzmpw, download updated google-services.json, and rebuild.",
+                message = "This APK's signing SHA-1 fingerprint is not registered in Firebase Console or Google Sign-In is disabled. Register your debug/release SHA-1 under Firebase Console → Project Settings → Your Apps → com.skyvault.vault, download updated google-services.json, and rebuild.",
                 isDeveloperConfigError = true
             )
         }

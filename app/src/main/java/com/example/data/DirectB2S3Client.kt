@@ -276,7 +276,7 @@ class DirectB2S3Client(
             throw IOException("Unable to determine exact file size for upload verification.")
         }
 
-        val fingerprint = sha256Short("uri|$uri|$objectKey|$exactSize")
+        val fingerprint = sha256Short("uri|${credentials.normalizedEndpoint}|${credentials.normalizedBucket}|$uri|$objectKey|$exactSize")
         val mediaMeta = extractUriMetadataSafe(uri, mimeType)
 
         if (exactSize <= MULTIPART_THRESHOLD_BYTES) {
@@ -285,6 +285,7 @@ class DirectB2S3Client(
                 objectKey = objectKey,
                 mimeType = mimeType,
                 exactSize = exactSize,
+                payloadHash = B2SigV4Signer.UNSIGNED_PAYLOAD,
                 openStream = {
                     appContext.contentResolver.openInputStream(uri)
                         ?: throw IOException("Unable to open selected file stream.")
@@ -335,14 +336,16 @@ class DirectB2S3Client(
             throw IOException("Source file does not exist: ${sourceFile.name}")
         }
         val exactSize = sourceFile.length()
-        val fingerprint = sha256Short("file|${sourceFile.canonicalPath}|$objectKey|$exactSize|${sourceFile.lastModified()}")
+        val fingerprint = sha256Short("file|${credentials.normalizedEndpoint}|${credentials.normalizedBucket}|${sourceFile.canonicalPath}|$objectKey|$exactSize|${sourceFile.lastModified()}")
 
         if (exactSize <= MULTIPART_THRESHOLD_BYTES) {
+            val exactHash = computeFileSha256Hex(sourceFile)
             uploadSinglePart(
                 credentials = credentials,
                 objectKey = objectKey,
                 mimeType = mimeType,
                 exactSize = exactSize,
+                payloadHash = exactHash,
                 openStream = { FileInputStream(sourceFile) },
                 onProgress = onProgress
             )
@@ -531,8 +534,8 @@ class DirectB2S3Client(
                     )
                     client.newCall(req).execute().use { resp ->
                         val body = resp.body?.string().orEmpty()
-                        if (!resp.isSuccessful) {
-                            throw IOException("B2 batch version delete failed (HTTP ${resp.code}): ${extractS3ErrorMessage(body)}")
+                        if (!resp.isSuccessful || body.contains("<Error>")) {
+                            throw IOException("Cloud batch version delete failed (HTTP ${resp.code}): ${extractS3ErrorMessage(body)}")
                         }
                     }
                 }
@@ -715,10 +718,20 @@ class DirectB2S3Client(
                 }
                 val stream = resp.body?.byteStream() ?: throw IOException("Empty cloud response stream")
                 destFile.parentFile?.mkdirs()
-                FileOutputStream(destFile).use { out ->
-                    val written = stream.copyTo(out, bufferSize = 64 * 1024)
-                    out.flush()
+                val tmp = File(destFile.parentFile, "${destFile.name}.tmp_${System.nanoTime()}")
+                try {
+                    val written = FileOutputStream(tmp).use { out ->
+                        val count = stream.copyTo(out, bufferSize = 64 * 1024)
+                        out.flush()
+                        count
+                    }
+                    if (!tmp.renameTo(destFile)) {
+                        tmp.copyTo(destFile, overwrite = true)
+                        tmp.delete()
+                    }
                     written
+                } finally {
+                    if (tmp.exists()) runCatching { tmp.delete() }
                 }
             }
         }
@@ -743,7 +756,7 @@ class DirectB2S3Client(
      */
     suspend fun abortResumableUpload(credentials: B2Credentials, uriOrPathKey: String, objectKey: String, totalBytes: Long) =
         withContext(Dispatchers.IO) {
-            val fingerprint = sha256Short("uri|$uriOrPathKey|$objectKey|$totalBytes")
+            val fingerprint = sha256Short("uri|${credentials.normalizedEndpoint}|${credentials.normalizedBucket}|$uriOrPathKey|$objectKey|$totalBytes")
             val state = loadResumeState(fingerprint) ?: return@withContext
             runCatching {
                 val abortReq = B2SigV4Signer.buildSignedRequest(
@@ -764,6 +777,7 @@ class DirectB2S3Client(
         objectKey: String,
         mimeType: String,
         exactSize: Long,
+        payloadHash: String = B2SigV4Signer.UNSIGNED_PAYLOAD,
         openStream: () -> InputStream,
         onProgress: (DirectUploadProgress) -> Unit
     ) {
@@ -793,15 +807,28 @@ class DirectB2S3Client(
             objectKey = objectKey,
             extraHeaders = mapOf("Content-Type" to mimeType.ifBlank { "application/octet-stream" }),
             body = streamingBody,
-            payloadHash = B2SigV4Signer.UNSIGNED_PAYLOAD
+            payloadHash = payloadHash
         )
 
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {
                 val errBody = resp.body?.string().orEmpty()
-                throw IOException("B2 upload failed (HTTP ${resp.code}): ${extractS3ErrorMessage(errBody)}")
+                throw IOException("Cloud upload failed (HTTP ${resp.code}): ${extractS3ErrorMessage(errBody)}")
             }
         }
+    }
+
+    private fun computeFileSha256Hex(file: File): String {
+        val digest = MessageDigest.getInstance("SHA-256")
+        FileInputStream(file).use { input ->
+            val buf = ByteArray(64 * 1024)
+            while (true) {
+                val n = input.read(buf)
+                if (n <= 0) break
+                digest.update(buf, 0, n)
+            }
+        }
+        return digest.digest().joinToString("") { "%02x".format(it) }
     }
 
     private suspend fun uploadMultipartResumable(
@@ -1157,58 +1184,88 @@ class DirectB2S3Client(
 
     private fun listVersionsForExactKey(credentials: B2Credentials, objectKey: String): List<VersionRef> {
         val versions = mutableListOf<VersionRef>()
-        val req = B2SigV4Signer.buildSignedRequest(
-            credentials = credentials,
-            method = "GET",
-            objectKey = null,
-            queryParams = mapOf(
+        var keyMarker: String? = null
+        var versionIdMarker: String? = null
+        var pageGuard = 0
+
+        while (pageGuard < 200) {
+            pageGuard++
+            val query = linkedMapOf(
                 "versions" to "",
                 "prefix" to objectKey
             )
-        )
-        client.newCall(req).execute().use { resp ->
-            if (!resp.isSuccessful) return emptyList()
-            val xml = resp.body?.string().orEmpty()
-            val parser = Xml.newPullParser()
-            parser.setInput(xml.reader())
-            var inVersionOrMarker = false
-            var currentTag: String? = null
-            var curKey: String? = null
-            var curVersionId: String? = null
+            if (!keyMarker.isNullOrEmpty()) query["key-marker"] = keyMarker
+            if (!versionIdMarker.isNullOrEmpty()) query["version-id-marker"] = versionIdMarker
 
-            var event = parser.eventType
-            while (event != XmlPullParser.END_DOCUMENT) {
-                when (event) {
-                    XmlPullParser.START_TAG -> {
-                        val name = parser.name
-                        if (name == "Version" || name == "DeleteMarker") {
-                            inVersionOrMarker = true
-                            curKey = null
-                            curVersionId = null
-                        } else if (inVersionOrMarker) {
-                            currentTag = name
-                        }
-                    }
-                    XmlPullParser.TEXT -> {
-                        if (inVersionOrMarker) {
-                            when (currentTag) {
-                                "Key" -> curKey = (curKey ?: "") + parser.text
-                                "VersionId" -> curVersionId = (curVersionId ?: "") + parser.text
-                            }
-                        }
-                    }
-                    XmlPullParser.END_TAG -> {
-                        val name = parser.name
-                        if (name == "Version" || name == "DeleteMarker") {
-                            if (curKey == objectKey && !curVersionId.isNullOrBlank()) {
-                                versions.add(VersionRef(curKey, curVersionId))
-                            }
-                            inVersionOrMarker = false
-                        }
-                        currentTag = null
-                    }
+            val req = B2SigV4Signer.buildSignedRequest(
+                credentials = credentials,
+                method = "GET",
+                objectKey = null,
+                queryParams = query
+            )
+            client.newCall(req).execute().use { resp ->
+                if (resp.code in listOf(400, 401, 403, 404, 501)) return emptyList()
+                if (!resp.isSuccessful) {
+                    val body = resp.body?.string().orEmpty()
+                    throw IOException("Cloud ListObjectVersions failed (HTTP ${resp.code}): ${extractS3ErrorMessage(body)}")
                 }
-                event = parser.next()
+                val xml = resp.body?.string().orEmpty()
+                val parser = Xml.newPullParser()
+                parser.setInput(xml.reader())
+                var inVersionOrMarker = false
+                var currentTag: String? = null
+                var curKey: String? = null
+                var curVersionId: String? = null
+                var isTruncated = false
+                var nextKeyMarker: String? = null
+                var nextVersionIdMarker: String? = null
+
+                var event = parser.eventType
+                while (event != XmlPullParser.END_DOCUMENT) {
+                    when (event) {
+                        XmlPullParser.START_TAG -> {
+                            val name = parser.name
+                            if (name == "Version" || name == "DeleteMarker") {
+                                inVersionOrMarker = true
+                                curKey = null
+                                curVersionId = null
+                            } else {
+                                currentTag = name
+                            }
+                        }
+                        XmlPullParser.TEXT -> {
+                            val text = parser.text ?: ""
+                            if (inVersionOrMarker) {
+                                when (currentTag) {
+                                    "Key" -> curKey = (curKey ?: "") + text
+                                    "VersionId" -> curVersionId = (curVersionId ?: "") + text
+                                }
+                            } else {
+                                when (currentTag) {
+                                    "IsTruncated" -> if (text.equals("true", ignoreCase = true)) isTruncated = true
+                                    "NextKeyMarker" -> nextKeyMarker = (nextKeyMarker ?: "") + text
+                                    "NextVersionIdMarker" -> nextVersionIdMarker = (nextVersionIdMarker ?: "") + text
+                                }
+                            }
+                        }
+                        XmlPullParser.END_TAG -> {
+                            val name = parser.name
+                            if (name == "Version" || name == "DeleteMarker") {
+                                if (curKey == objectKey && !curVersionId.isNullOrBlank()) {
+                                    versions.add(VersionRef(curKey, curVersionId))
+                                }
+                                inVersionOrMarker = false
+                            }
+                            currentTag = null
+                        }
+                    }
+                    event = parser.next()
+                }
+                if (!isTruncated || nextKeyMarker.isNullOrBlank()) {
+                    return versions
+                }
+                keyMarker = nextKeyMarker
+                versionIdMarker = nextVersionIdMarker
             }
         }
         return versions

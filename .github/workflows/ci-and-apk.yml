@@ -2,10 +2,15 @@ name: Android CI & Single APK Release
 
 on:
   push:
-    branches: [ main, "feat/**" ]
+    branches: [ main ]
     tags: [ "v*" ]
   pull_request:
     branches: [ main ]
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -16,6 +21,9 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Verify server syntax (Node.js)
+        run: node --check server/index.mjs
 
       - name: Set up JDK 17
         uses: actions/setup-java@v4
@@ -29,8 +37,8 @@ jobs:
       - name: Make gradlew executable
         run: chmod +x gradlew
 
-      - name: Run unit tests, lint, and build APK
-        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace
+      - name: Run unit tests, lint, debug APK, and release R8 shrink check
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug assembleRelease --stacktrace
 
       - name: Rename single downloadable APK
         id: apk
@@ -44,7 +52,7 @@ jobs:
             VER="${GITHUB_REF#refs/tags/}"
             OUT_APK="SkyVault-${VER}.apk"
           else
-            OUT_APK="SkyVault-v2.0.0.apk"
+            OUT_APK="SkyVault-v2.0.1.apk"
           fi
           cp "$SRC_APK" "$OUT_APK"
           echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
@@ -68,18 +76,18 @@ jobs:
           ### Direct Single APK Download
           Tap **\`${APK_FILE}\`** below under **Assets** to download and install SkyVault directly on your Android phone.
 
-          #### What's New in ${TAG}
-          - **Zero-Knowledge Client-Side Encryption (\`SKV2\`)**: Chunked 4 MB \`AES-256-GCM\` encryption on-device before upload with PBKDF2 (210k iterations) Master Password + 24-character Recovery Key.
-          - **Zero Outside Access**: Opaque \`vault/v2/<uuid>.enc\` cloud keys, encrypted metadata manifest (\`index_v2.enc\`), public share URLs disabled, \`FLAG_SECURE\` screenshot blocking enabled by default, hardware Biometric Unlock, escalating monotonic lockout, auto-lock cache wiping, \`allowBackup="false"\`, and scoped \`FileProvider\`.
-          - **Multi-Cloud Free Pool (38 GB Safe Cap)**: Oracle Cloud (19 GB safe / 20 GB free) + Backblaze B2 (9.5 GB safe / 10 GB free) + Cloudflare R2 (9.5 GB safe / 10 GB free) with automatic headroom routing and R2/OCI/B2 S3 compatibility fixes. Works out of the box in encrypted on-device mode before connecting cloud keys.
-          - **Smart Auto-Organizer**: 100% on-device sorting into IDs & Official Docs, Bills & Receipts, Scans, Work & Study, Photos/YYYY-MM, Videos/YYYY-MM, Audio, and Archives + SHA-256 duplicate finder.
-          - **Luxury Visuals & Custom Logo**: Bespoke shield-cloud glass vault icon, Android 13+ monochrome themed icon, counter-rotating vault dial splash animation, and obsidian midnight glass + champagne gold palette.
+          #### What's Fixed & Hardened in ${TAG}
+          - **Zero ANR Freezes**: Moved all PBKDF2 (210k iteration) key setup, unlock, recovery reset, and password change work onto background \`Dispatchers.Default\` threads with live progress indicators.
+          - **Stronger Security & Lockout**: Enforced brute-force lockout on password change and recovery key reset, sensitive clipboard flag (\`EXTRA_IS_SENSITIVE\`) on Android 13+, constant-time key fingerprint comparison, plaintext buffer zeroing in \`finally\` blocks, rotation-safe Recovery Key display, and fixed auto-lock suppression expiry.
+          - **Zero Data Loss & No Delete Resurrection**: Added encrypted deletion tombstones inside \`index_v2.enc\`, Mutex-serialized manifest persistence & concurrent upload merging, strict cloud delete verification (keeping failed deletes in Trash instead of orphaning cloud blobs), atomic \`.tmp\` + \`fsync\` + rename writes, and blocked \`InternalVaultMigrator\` from touching v2 encrypted directories.
+          - **Multi-Cloud Reliability (Oracle / B2 / R2)**: Added exact SHA-256 single-part file hashing for Oracle OCI compatibility, paginated \`ListObjectVersions\` with XML \`<Error>\` body checking, endpoint-scoped multipart resume fingerprints, honest cloud-pool-full fallback warnings, and per-provider test status banners.
+          - **Smart Organizer & UI Polish**: Fixed substring false positives (e.g. \`japan trip\` / \`syntax\`) via word-boundary matching, replaced dead share-link icon in Preview with working scoped \`FileProvider\` **Decrypt & Share**, fixed stale video/Trash labels, and verified R8 release minification in CI.
           EOF
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" "$APK_FILE" --clobber
             gh release edit "$TAG" --notes-file release-notes.md
           else
             gh release create "$TAG" "$APK_FILE" \
-              --title "SkyVault ${TAG} — Zero-Knowledge Multi-Cloud Vault" \
+              --title "SkyVault ${TAG} — Security Audit & Hardening Release" \
               --notes-file release-notes.md
           fi

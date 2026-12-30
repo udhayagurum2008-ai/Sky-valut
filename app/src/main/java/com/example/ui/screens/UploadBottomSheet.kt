@@ -27,11 +27,11 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudUpload
 import androidx.compose.material.icons.rounded.Info
-import androidx.compose.material.icons.rounded.InsertDriveFile
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -195,7 +195,7 @@ fun UploadBottomSheet(
                         .testTag("upload_pick_photos_button")
                 )
                 UploadSourceTile(
-                    icon = Icons.Rounded.InsertDriveFile,
+                    icon = Icons.AutoMirrored.Rounded.InsertDriveFile,
                     label = stringResource(id = R.string.upload_pick_files),
                     accent = VaultIndigo,
                     onClick = {
@@ -374,7 +374,8 @@ private fun TransferRowCard(
                         UploadStatus.UPLOADING -> {
                             val pct = (transfer.progress * 100).toInt()
                             val providerSuffix = if (transfer.targetProviderLabel.isNotBlank()) " • ${transfer.targetProviderLabel}" else ""
-                            "${transfer.phaseLabel} $pct%$providerSuffix • ${VaultFormatters.formatSpeed(transfer.speedBytesPerSec)}"
+                            val speedSuffix = if (transfer.speedBytesPerSec > 0L) " • ${VaultFormatters.formatSpeed(transfer.speedBytesPerSec)}" else ""
+                            "${transfer.phaseLabel} $pct%$providerSuffix$speedSuffix"
                         }
                         UploadStatus.PAUSED -> "Paused • ${VaultFormatters.formatSize(transfer.uploadedBytes)} of ${VaultFormatters.formatSize(transfer.totalBytes)}"
                         UploadStatus.FAILED -> transfer.errorMessage ?: "Upload failed • Tap retry"
@@ -439,19 +440,19 @@ private data class PickedFileMeta(val name: String, val mimeType: String, val si
 
 private fun resolveUriMetadata(context: Context, uri: Uri): PickedFileMeta {
     var displayName = "Vault_Upload_${System.currentTimeMillis() % 10000}"
-    var size = 1_000_000L
+    var size = 0L
     val mimeType = context.contentResolver.getType(uri) ?: "application/octet-stream"
     runCatching {
         context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
             if (cursor.moveToFirst()) {
                 val nameIndex = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                 val sizeIndex = cursor.getColumnIndex(OpenableColumns.SIZE)
-                if (nameIndex >= 0) {
+                if (nameIndex >= 0 && !cursor.isNull(nameIndex)) {
                     cursor.getString(nameIndex)?.takeIf { it.isNotBlank() }?.let { displayName = it }
                 }
-                if (sizeIndex >= 0) {
+                if (sizeIndex >= 0 && !cursor.isNull(sizeIndex)) {
                     val s = cursor.getLong(sizeIndex)
-                    if (s > 0L) size = s
+                    if (s >= 0L) size = s
                 }
             }
         }

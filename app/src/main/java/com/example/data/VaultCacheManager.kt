@@ -23,8 +23,9 @@ class VaultCacheManager(context: Context) {
     fun previewFileFor(cacheKey: String, fileName: String): File {
         previewCacheDir.mkdirs()
         val ext = fileName.substringAfterLast('.', "").take(8).replace(Regex("[^a-zA-Z0-9]"), "")
-        val safeId = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80)
+        val safeId = cacheKey.replace(Regex("[^a-zA-Z0-9._-]"), "_").trimStart('.').take(80).ifBlank { "preview" }
         val target = File(previewCacheDir, if (ext.isNotEmpty()) "$safeId.$ext" else safeId)
+        assertContained(previewCacheDir, target)
         if (target.exists()) {
             target.setLastModified(System.currentTimeMillis())
         }
@@ -38,14 +39,27 @@ class VaultCacheManager(context: Context) {
 
     fun encStagingFile(name: String): File {
         encStagingDir.mkdirs()
-        val safe = name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80)
-        return File(encStagingDir, safe)
+        val safe = name.replace(Regex("[^a-zA-Z0-9._-]"), "_").trimStart('.').take(80).ifBlank { "stage.enc" }
+        val target = File(encStagingDir, safe)
+        assertContained(encStagingDir, target)
+        return target
     }
 
     fun sharedExportFile(fileName: String): File {
         sharedExportsDir.mkdirs()
-        val safe = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "shared_file" }
-        return File(sharedExportsDir, safe)
+        val safe = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").trimStart('.').take(120).ifBlank { "shared_file" }
+        val target = File(sharedExportsDir, safe)
+        assertContained(sharedExportsDir, target)
+        return target
+    }
+
+    private fun assertContained(parentDir: File, target: File) {
+        val canonicalParent = parentDir.canonicalFile
+        val canonicalTarget = target.canonicalFile
+        val prefix = canonicalParent.path.trimEnd(File.separatorChar) + File.separatorChar
+        if (!canonicalTarget.path.startsWith(prefix)) {
+            throw SecurityException("Blocked path outside cache directory")
+        }
     }
 
     /**

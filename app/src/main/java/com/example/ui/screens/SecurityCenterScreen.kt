@@ -62,6 +62,7 @@ import com.example.ui.theme.SkyVaultTheme
 import com.example.ui.theme.VaultCyan
 import com.example.ui.theme.VaultGold
 import com.example.ui.theme.VaultIndigo
+import kotlinx.coroutines.launch
 
 @Composable
 fun SecurityCenterScreen(
@@ -75,11 +76,12 @@ fun SecurityCenterScreen(
     onToggleFlagSecure: (Boolean) -> Unit,
     onToggleAutoOrganize: (Boolean) -> Unit,
     onSelectAutoLockTimeout: (AutoLockTimeout) -> Unit,
-    onChangePassword: (current: String, next: String) -> Result<Unit>,
+    onChangePassword: suspend (current: String, next: String) -> Result<Unit>,
     onLockNow: () -> Unit
 ) {
     BackHandler { onBack() }
     val colors = SkyVaultTheme.colors
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
     var showChangePassword by remember { mutableStateOf(false) }
 
     Box(
@@ -283,9 +285,10 @@ fun SecurityCenterScreen(
         var newPw by remember { mutableStateOf("") }
         var confirmPw by remember { mutableStateOf("") }
         var err by remember { mutableStateOf<String?>(null) }
+        var isUpdating by remember { mutableStateOf(false) }
 
         AlertDialog(
-            onDismissRequest = { showChangePassword = false },
+            onDismissRequest = { if (!isUpdating) showChangePassword = false },
             title = { Text("Change Master Password") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
@@ -298,6 +301,7 @@ fun SecurityCenterScreen(
                         value = currentPw,
                         onValueChange = { currentPw = it; err = null },
                         label = { Text("Current Password") },
+                        enabled = !isUpdating,
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
@@ -305,6 +309,7 @@ fun SecurityCenterScreen(
                         value = newPw,
                         onValueChange = { newPw = it; err = null },
                         label = { Text("New Password") },
+                        enabled = !isUpdating,
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
@@ -312,6 +317,7 @@ fun SecurityCenterScreen(
                         value = confirmPw,
                         onValueChange = { confirmPw = it; err = null },
                         label = { Text("Confirm New Password") },
+                        enabled = !isUpdating,
                         visualTransformation = PasswordVisualTransformation(),
                         singleLine = true
                     )
@@ -320,21 +326,39 @@ fun SecurityCenterScreen(
             },
             confirmButton = {
                 Button(
+                    enabled = !isUpdating,
                     onClick = {
                         if (newPw != confirmPw) {
                             err = "New passwords do not match."
                             return@Button
                         }
-                        onChangePassword(currentPw, newPw)
-                            .onSuccess { showChangePassword = false }
-                            .onFailure { e -> err = e.message ?: "Failed to update password." }
+                        isUpdating = true
+                        err = null
+                        val curCopy = currentPw
+                        val nextCopy = newPw
+                        scope.launch {
+                            val res = onChangePassword(curCopy, nextCopy)
+                            isUpdating = false
+                            res.onSuccess { showChangePassword = false }
+                                .onFailure { e -> err = e.message ?: "Failed to update password." }
+                        }
                     }
                 ) {
-                    Text("Update")
+                    if (isUpdating) {
+                        androidx.compose.material3.CircularProgressIndicator(
+                            color = Color.White,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text("Updating…")
+                    } else {
+                        Text("Update")
+                    }
                 }
             },
             dismissButton = {
-                TextButton(onClick = { showChangePassword = false }) { Text("Cancel") }
+                TextButton(enabled = !isUpdating, onClick = { showChangePassword = false }) { Text("Cancel") }
             }
         )
     }

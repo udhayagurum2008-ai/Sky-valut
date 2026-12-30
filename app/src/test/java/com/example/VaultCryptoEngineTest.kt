@@ -123,4 +123,67 @@ class VaultCryptoEngineTest {
         }
         assertTrue("Expected wrong DEK to fail decryption", wrongKeyFailed)
     }
+
+    @Test
+    fun `encryptStream and decryptStream respect checkCancelled immediately`() {
+        val dek = VaultCryptoEngine.generateRandomBytes(32)
+        val plain = ByteArray(16 * 1024) { it.toByte() }
+        var encCalls = 0
+        var encCancelled = false
+        try {
+            VaultCryptoEngine.encryptStream(
+                dek = dek,
+                input = ByteArrayInputStream(plain),
+                output = ByteArrayOutputStream(),
+                chunkSizeBytes = 2048,
+                checkCancelled = {
+                    encCalls++
+                    if (encCalls >= 2) throw InterruptedException("Cancelled")
+                }
+            )
+        } catch (_: InterruptedException) {
+            encCancelled = true
+        }
+        assertTrue("Expected encryptStream to abort via checkCancelled", encCancelled)
+
+        val encOut = ByteArrayOutputStream()
+        VaultCryptoEngine.encryptStream(dek, ByteArrayInputStream(plain), encOut, chunkSizeBytes = 2048)
+        var decCalls = 0
+        var decCancelled = false
+        try {
+            VaultCryptoEngine.decryptStream(
+                dek = dek,
+                input = ByteArrayInputStream(encOut.toByteArray()),
+                output = ByteArrayOutputStream(),
+                checkCancelled = {
+                    decCalls++
+                    if (decCalls >= 2) throw InterruptedException("Cancelled")
+                }
+            )
+        } catch (_: InterruptedException) {
+            decCancelled = true
+        }
+        assertTrue("Expected decryptStream to abort via checkCancelled", decCancelled)
+    }
+
+    @Test
+    fun `tampered key fingerprint and incomplete recovery key are rejected`() {
+        val setup = VaultCryptoEngine.setupNewVault("VaultPass!2026", iterations = 2_000)
+        val badBundle = setup.bundle.copy(keyFingerprint = "0000000000000000")
+        var fpFailed = false
+        try {
+            VaultCryptoEngine.unlockWithPassword(badBundle, "VaultPass!2026")
+        } catch (_: GeneralSecurityException) {
+            fpFailed = true
+        }
+        assertTrue("Expected mismatched key fingerprint to fail", fpFailed)
+
+        var shortRecFailed = false
+        try {
+            VaultCryptoEngine.unlockWithRecoveryKey(setup.bundle, "ABCD-EFGH")
+        } catch (_: GeneralSecurityException) {
+            shortRecFailed = true
+        }
+        assertTrue("Expected short recovery key to be rejected", shortRecFailed)
+    }
 }

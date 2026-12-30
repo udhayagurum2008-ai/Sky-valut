@@ -214,7 +214,7 @@ fun TrashScreen(
                                                 text = if (item.isFolder) {
                                                     "Folder • Restores with nested files"
                                                 } else {
-                                                    "${VaultFormatters.formatSize(item.sizeBytes)} • ${item.b2VersionsCount} B2 version${if (item.b2VersionsCount > 1) "s" else ""}"
+                                                    "${VaultFormatters.formatSize(item.sizeBytes)} • ${item.cloudProvider.shortName}"
                                                 },
                                                 style = MaterialTheme.typography.bodySmall,
                                                 color = colors.mutedText

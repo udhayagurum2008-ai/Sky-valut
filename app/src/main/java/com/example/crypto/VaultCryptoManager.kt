@@ -268,7 +268,8 @@ object VaultCryptoEngine {
         input: InputStream,
         output: OutputStream,
         chunkSizeBytes: Int = DEFAULT_CHUNK_SIZE_BYTES,
-        onBytesRead: ((Long) -> Unit)? = null
+        onBytesRead: ((Long) -> Unit)? = null,
+        checkCancelled: (() -> Unit)? = null
     ): EncryptStreamResult {
         require(dek.size == KEY_LENGTH_BYTES) { "Expected 256-bit DEK" }
         require(chunkSizeBytes in 1024..(16 * 1024 * 1024)) { "Chunk size out of safe bounds" }
@@ -294,53 +295,59 @@ object VaultCryptoEngine {
         var totalEnc = header.size.toLong()
         var chunkIndex = 0
 
-        // Read first lookahead byte to accurately mark the final chunk without extra buffering
-        var pendingFirstByte = input.read(lookahead)
-        if (pendingFirstByte == -1) {
-            // 0-byte file: emit one empty authenticated final chunk
-            val cipherChunk = encryptChunk(secretKey, noncePrefix, chunkIndex, chunkSizeBytes, isFinal = true, ByteArray(0), 0)
-            ByteBuffer.wrap(lenBuf).putInt(cipherChunk.size)
-            output.write(lenBuf)
-            output.write(cipherChunk)
-            totalEnc += 4L + cipherChunk.size.toLong()
-            chunkIndex = 1
-        } else {
-            while (pendingFirstByte == 1) {
-                buffer[0] = lookahead[0]
-                var filled = 1
-                while (filled < chunkSizeBytes) {
-                    val n = input.read(buffer, filled, chunkSizeBytes - filled)
-                    if (n == -1) break
-                    filled += n
-                }
-
-                // Peek next byte to know whether this chunk is final
-                val nextPeek = if (filled == chunkSizeBytes) input.read(lookahead) else -1
-                val isFinal = (nextPeek == -1)
-
-                digest.update(buffer, 0, filled)
-                val cipherChunk = encryptChunk(secretKey, noncePrefix, chunkIndex, chunkSizeBytes, isFinal, buffer, filled)
+        try {
+            checkCancelled?.invoke()
+            // Read first lookahead byte to accurately mark the final chunk without extra buffering
+            var pendingFirstByte = input.read(lookahead)
+            if (pendingFirstByte == -1) {
+                // 0-byte file: emit one empty authenticated final chunk
+                val cipherChunk = encryptChunk(secretKey, noncePrefix, chunkIndex, chunkSizeBytes, isFinal = true, ByteArray(0), 0)
                 ByteBuffer.wrap(lenBuf).putInt(cipherChunk.size)
                 output.write(lenBuf)
                 output.write(cipherChunk)
-
-                totalPlain += filled.toLong()
                 totalEnc += 4L + cipherChunk.size.toLong()
-                chunkIndex++
-                onBytesRead?.invoke(totalPlain)
+                chunkIndex = 1
+            } else {
+                while (pendingFirstByte == 1) {
+                    checkCancelled?.invoke()
+                    buffer[0] = lookahead[0]
+                    var filled = 1
+                    while (filled < chunkSizeBytes) {
+                        val n = input.read(buffer, filled, chunkSizeBytes - filled)
+                        if (n == -1) break
+                        filled += n
+                    }
 
-                pendingFirstByte = nextPeek
+                    // Peek next byte to know whether this chunk is final
+                    val nextPeek = if (filled == chunkSizeBytes) input.read(lookahead) else -1
+                    val isFinal = (nextPeek == -1)
+
+                    digest.update(buffer, 0, filled)
+                    val cipherChunk = encryptChunk(secretKey, noncePrefix, chunkIndex, chunkSizeBytes, isFinal, buffer, filled)
+                    ByteBuffer.wrap(lenBuf).putInt(cipherChunk.size)
+                    output.write(lenBuf)
+                    output.write(cipherChunk)
+
+                    totalPlain += filled.toLong()
+                    totalEnc += 4L + cipherChunk.size.toLong()
+                    chunkIndex++
+                    onBytesRead?.invoke(totalPlain)
+
+                    pendingFirstByte = nextPeek
+                }
             }
-        }
 
-        Arrays.fill(buffer, 0.toByte())
-        output.flush()
-        return EncryptStreamResult(
-            plaintextBytes = totalPlain,
-            encryptedBytes = totalEnc,
-            plaintextSha256Hex = bytesToHex(digest.digest()),
-            chunkCount = chunkIndex
-        )
+            output.flush()
+            return EncryptStreamResult(
+                plaintextBytes = totalPlain,
+                encryptedBytes = totalEnc,
+                plaintextSha256Hex = bytesToHex(digest.digest()),
+                chunkCount = chunkIndex
+            )
+        } finally {
+            Arrays.fill(buffer, 0.toByte())
+            Arrays.fill(lookahead, 0.toByte())
+        }
     }
 
     /**
@@ -351,7 +358,8 @@ object VaultCryptoEngine {
         dek: ByteArray,
         input: InputStream,
         output: OutputStream,
-        onBytesWritten: ((Long) -> Unit)? = null
+        onBytesWritten: ((Long) -> Unit)? = null,
+        checkCancelled: (() -> Unit)? = null
     ): Long {
         require(dek.size == KEY_LENGTH_BYTES) { "Expected 256-bit DEK" }
 
@@ -380,6 +388,7 @@ object VaultCryptoEngine {
         var totalPlain = 0L
 
         while (true) {
+            checkCancelled?.invoke()
             val firstRead = input.read(lenBuf, 0, 1)
             if (firstRead == -1) {
                 throw GeneralSecurityException("Encrypted file was truncated before final chunk.")
@@ -399,19 +408,33 @@ object VaultCryptoEngine {
             val isFinal = (peek == -1)
 
             val plainChunk = decryptChunk(secretKey, noncePrefix, chunkIndex, chunkSizeBytes, isFinal, frame)
-            if (plainChunk.isNotEmpty()) {
-                output.write(plainChunk)
-                totalPlain += plainChunk.size.toLong()
-                onBytesWritten?.invoke(totalPlain)
+            try {
+                if (plainChunk.isNotEmpty()) {
+                    output.write(plainChunk)
+                    totalPlain += plainChunk.size.toLong()
+                    onBytesWritten?.invoke(totalPlain)
+                }
+            } finally {
+                Arrays.fill(plainChunk, 0.toByte())
             }
-            Arrays.fill(plainChunk, 0.toByte())
             chunkIndex++
 
             if (isFinal) {
                 break
             } else {
-                // Put peeked byte back into the stream loop via single-byte wrapper
-                return totalPlain + continueDecrypting(secretKey, noncePrefix, chunkSizeBytes, chunkIndex, peek.toByte(), input, output, totalPlain, onBytesWritten)
+                // Continue loop with peeked byte without recursion overhead
+                return totalPlain + continueDecrypting(
+                    secretKey = secretKey,
+                    noncePrefix = noncePrefix,
+                    chunkSizeBytes = chunkSizeBytes,
+                    startIndex = chunkIndex,
+                    firstByte = peek.toByte(),
+                    input = input,
+                    output = output,
+                    initialTotalPlain = totalPlain,
+                    onBytesWritten = onBytesWritten,
+                    checkCancelled = checkCancelled
+                )
             }
         }
 
@@ -428,7 +451,8 @@ object VaultCryptoEngine {
         input: InputStream,
         output: OutputStream,
         initialTotalPlain: Long,
-        onBytesWritten: ((Long) -> Unit)?
+        onBytesWritten: ((Long) -> Unit)?,
+        checkCancelled: (() -> Unit)?
     ): Long {
         val lenBuf = ByteArray(4)
         var chunkIndex = startIndex
@@ -436,6 +460,7 @@ object VaultCryptoEngine {
         var addedPlain = 0L
 
         while (true) {
+            checkCancelled?.invoke()
             lenBuf[0] = carryByte.toByte()
             readFullyOffset(input, lenBuf, 1, 3)
             val frameLen = ByteBuffer.wrap(lenBuf).int
@@ -449,12 +474,15 @@ object VaultCryptoEngine {
             val isFinal = (peek == -1)
 
             val plainChunk = decryptChunk(secretKey, noncePrefix, chunkIndex, chunkSizeBytes, isFinal, frame)
-            if (plainChunk.isNotEmpty()) {
-                output.write(plainChunk)
-                addedPlain += plainChunk.size.toLong()
-                onBytesWritten?.invoke(initialTotalPlain + addedPlain)
+            try {
+                if (plainChunk.isNotEmpty()) {
+                    output.write(plainChunk)
+                    addedPlain += plainChunk.size.toLong()
+                    onBytesWritten?.invoke(initialTotalPlain + addedPlain)
+                }
+            } finally {
+                Arrays.fill(plainChunk, 0.toByte())
             }
-            Arrays.fill(plainChunk, 0.toByte())
             chunkIndex++
 
             if (isFinal) break
@@ -536,8 +564,9 @@ object VaultCryptoEngine {
     }
 
     private fun verifyFingerprint(bundle: KeyBundle, dek: ByteArray) {
-        val actual = sha256Hex(dek).take(16)
-        if (!actual.equals(bundle.keyFingerprint, ignoreCase = true)) {
+        val actual = sha256Hex(dek).take(16).lowercase().toByteArray(Charsets.UTF_8)
+        val expected = bundle.keyFingerprint.lowercase().toByteArray(Charsets.UTF_8)
+        if (!MessageDigest.isEqual(actual, expected)) {
             throw GeneralSecurityException("Vault key fingerprint mismatch.")
         }
     }

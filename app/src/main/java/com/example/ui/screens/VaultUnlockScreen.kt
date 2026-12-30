@@ -58,9 +58,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
@@ -78,6 +76,7 @@ import com.example.ui.theme.VaultCyan
 import com.example.ui.theme.VaultGold
 import com.example.ui.theme.VaultIndigo
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 
 /**
  * Mandatory Zero-Knowledge Setup & Unlock gate.
@@ -90,24 +89,27 @@ fun VaultUnlockScreen(
     isBiometricEnabled: Boolean,
     keyFingerprint: String?,
     lockoutSecondsProvider: () -> Long,
-    onSetupVault: (password: String) -> Result<String>,
+    onSetupVault: suspend (password: String) -> Result<String>,
     onConfirmSetupDone: () -> Unit,
-    onUnlockPassword: (password: String) -> Result<Unit>,
-    onUnlockRecoveryAndReset: (recoveryKey: String, newPassword: String) -> Result<Unit>,
-    onTriggerBiometric: () -> Unit
+    onUnlockPassword: suspend (password: String) -> Result<Unit>,
+    onUnlockRecoveryAndReset: suspend (recoveryKey: String, newPassword: String) -> Result<Unit>,
+    onTriggerBiometric: () -> Unit,
+    pendingRecoveryKey: String? = null
 ) {
     val colors = SkyVaultTheme.colors
-    val clipboard = LocalClipboardManager.current
+    val context = androidx.compose.ui.platform.LocalContext.current
+    val scope = androidx.compose.runtime.rememberCoroutineScope()
 
     var password by remember { mutableStateOf("") }
     var confirmPassword by remember { mutableStateOf("") }
     var showPassword by remember { mutableStateOf(false) }
     var recoveryKeyInput by remember { mutableStateOf("") }
     var inRecoveryMode by remember { mutableStateOf(false) }
-    var generatedRecoveryKey by remember { mutableStateOf<String?>(null) }
+    var generatedRecoveryKey by remember(pendingRecoveryKey) { mutableStateOf(pendingRecoveryKey) }
     var savedKeyChecked by remember { mutableStateOf(false) }
     var copiedNotice by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
+    var isWorking by remember { mutableStateOf(false) }
     var lockoutRemaining by remember { mutableLongStateOf(lockoutSecondsProvider()) }
 
     LaunchedEffect(Unit) {
@@ -121,6 +123,18 @@ fun VaultUnlockScreen(
             delay(1000L)
             lockoutRemaining = lockoutSecondsProvider()
         }
+    }
+
+    fun copyRecoveryKeySecurely(text: String) {
+        val cm = context.getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager ?: return
+        val clip = android.content.ClipData.newPlainText("SkyVault Recovery Key", text)
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU) {
+            clip.description.extras = android.os.PersistableBundle().apply {
+                putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+            }
+        }
+        cm.setPrimaryClip(clip)
+        copiedNotice = true
     }
 
     val pwStrength = remember(password) { computeStrengthScore(password) }
@@ -235,10 +249,7 @@ fun VaultUnlockScreen(
                                         textAlign = TextAlign.Center
                                     )
                                     OutlinedButton(
-                                        onClick = {
-                                            clipboard.setText(AnnotatedString(generatedRecoveryKey.orEmpty()))
-                                            copiedNotice = true
-                                        },
+                                        onClick = { copyRecoveryKeySecurely(generatedRecoveryKey.orEmpty()) },
                                         shape = RoundedCornerShape(10.dp),
                                         border = BorderStroke(1.dp, VaultGold.copy(alpha = 0.5f))
                                     ) {
@@ -332,6 +343,7 @@ fun VaultUnlockScreen(
                                         )
                                     }
                                 },
+                                enabled = !isWorking,
                                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 singleLine = true,
@@ -373,6 +385,7 @@ fun VaultUnlockScreen(
                                 },
                                 label = { Text("Confirm Master Password") },
                                 leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, tint = VaultIndigo) },
+                                enabled = !isWorking,
                                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 singleLine = true,
@@ -393,16 +406,24 @@ fun VaultUnlockScreen(
                                         err != null -> errorText = err
                                         password != confirmPassword -> errorText = "Passwords do not match."
                                         else -> {
-                                            onSetupVault(password)
-                                                .onSuccess { recKey ->
+                                            isWorking = true
+                                            errorText = null
+                                            val pwCopy = password
+                                            scope.launch {
+                                                val res = onSetupVault(pwCopy)
+                                                isWorking = false
+                                                res.onSuccess { recKey ->
                                                     generatedRecoveryKey = recKey
                                                     password = ""
                                                     confirmPassword = ""
+                                                }.onFailure { e ->
+                                                    errorText = e.message ?: "Setup failed."
                                                 }
-                                                .onFailure { e -> errorText = e.message ?: "Setup failed." }
+                                            }
                                         }
                                     }
                                 },
+                                enabled = !isWorking,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -411,9 +432,19 @@ fun VaultUnlockScreen(
                                     .testTag("vault_create_btn"),
                                 colors = ButtonDefaults.buttonColors(containerColor = Color.Transparent)
                             ) {
-                                Icon(Icons.Rounded.Shield, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Generate Vault Keys", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                if (isWorking) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Deriving 256-bit Keys…", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                } else {
+                                    Icon(Icons.Rounded.Shield, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Generate Vault Keys", color = Color.White, fontWeight = FontWeight.SemiBold)
+                                }
                             }
                         } else if (inRecoveryMode) {
                             OutlinedTextField(
@@ -425,6 +456,7 @@ fun VaultUnlockScreen(
                                 label = { Text("24-Character Recovery Key") },
                                 placeholder = { Text("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX") },
                                 leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, tint = VaultGold) },
+                                enabled = !isWorking,
                                 singleLine = true,
                                 shape = RoundedCornerShape(14.dp),
                                 modifier = Modifier.fillMaxWidth()
@@ -437,6 +469,30 @@ fun VaultUnlockScreen(
                                 },
                                 label = { Text("New Master Password") },
                                 leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, tint = VaultCyan) },
+                                trailingIcon = {
+                                    IconButton(onClick = { showPassword = !showPassword }) {
+                                        Icon(
+                                            if (showPassword) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                            contentDescription = "Toggle password"
+                                        )
+                                    }
+                                },
+                                enabled = !isWorking,
+                                visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
+                                keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+                                singleLine = true,
+                                shape = RoundedCornerShape(14.dp),
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = confirmPassword,
+                                onValueChange = {
+                                    confirmPassword = it
+                                    errorText = null
+                                },
+                                label = { Text("Confirm New Password") },
+                                leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, tint = VaultIndigo) },
+                                enabled = !isWorking,
                                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 singleLine = true,
@@ -460,26 +516,53 @@ fun VaultUnlockScreen(
                                         errorText = pwErr
                                         return@Button
                                     }
-                                    onUnlockRecoveryAndReset(recoveryKeyInput, password)
-                                        .onFailure { e ->
+                                    if (password != confirmPassword) {
+                                        errorText = "New passwords do not match."
+                                        return@Button
+                                    }
+                                    isWorking = true
+                                    errorText = null
+                                    val recCopy = recoveryKeyInput
+                                    val pwCopy = password
+                                    scope.launch {
+                                        val res = onUnlockRecoveryAndReset(recCopy, pwCopy)
+                                        isWorking = false
+                                        res.onSuccess {
+                                            password = ""
+                                            confirmPassword = ""
+                                            recoveryKeyInput = ""
+                                        }.onFailure { e ->
                                             errorText = e.message ?: "Recovery failed."
                                             lockoutRemaining = lockoutSecondsProvider()
                                         }
+                                    }
                                 },
-                                enabled = lockoutRemaining == 0L,
+                                enabled = lockoutRemaining == 0L && !isWorking,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = VaultIndigo),
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .height(50.dp)
                             ) {
-                                Text("Reset Password & Unlock", color = Color.White)
+                                if (isWorking) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Verifying Key…", color = Color.White)
+                                } else {
+                                    Text("Reset Password & Unlock", color = Color.White)
+                                }
                             }
                             TextButton(
                                 onClick = {
                                     inRecoveryMode = false
+                                    confirmPassword = ""
                                     errorText = null
                                 },
+                                enabled = !isWorking,
                                 modifier = Modifier.align(Alignment.CenterHorizontally)
                             ) {
                                 Text("Back to Master Password")
@@ -502,6 +585,7 @@ fun VaultUnlockScreen(
                                         )
                                     }
                                 },
+                                enabled = !isWorking,
                                 visualTransformation = if (showPassword) VisualTransformation.None else PasswordVisualTransformation(),
                                 keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                                 singleLine = true,
@@ -532,14 +616,20 @@ fun VaultUnlockScreen(
 
                             Button(
                                 onClick = {
-                                    onUnlockPassword(password)
-                                        .onSuccess { password = "" }
-                                        .onFailure { e ->
-                                            errorText = e.message ?: "Incorrect password."
-                                            lockoutRemaining = lockoutSecondsProvider()
-                                        }
+                                    isWorking = true
+                                    errorText = null
+                                    val pwCopy = password
+                                    scope.launch {
+                                        val res = onUnlockPassword(pwCopy)
+                                        isWorking = false
+                                        res.onSuccess { password = "" }
+                                            .onFailure { e ->
+                                                errorText = e.message ?: "Incorrect password."
+                                                lockoutRemaining = lockoutSecondsProvider()
+                                            }
+                                    }
                                 },
-                                enabled = lockoutRemaining == 0L && password.isNotEmpty(),
+                                enabled = lockoutRemaining == 0L && password.isNotEmpty() && !isWorking,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = VaultIndigo),
                                 modifier = Modifier
@@ -547,15 +637,25 @@ fun VaultUnlockScreen(
                                     .height(52.dp)
                                     .testTag("vault_unlock_btn")
                             ) {
-                                Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text("Unlock Vault", color = Color.White)
+                                if (isWorking) {
+                                    androidx.compose.material3.CircularProgressIndicator(
+                                        color = Color.White,
+                                        strokeWidth = 2.dp,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Decrypting Keys…", color = Color.White)
+                                } else {
+                                    Icon(Icons.Rounded.LockOpen, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text("Unlock Vault", color = Color.White)
+                                }
                             }
 
                             if (isBiometricEnabled) {
                                 OutlinedButton(
                                     onClick = onTriggerBiometric,
-                                    enabled = lockoutRemaining == 0L,
+                                    enabled = lockoutRemaining == 0L && !isWorking,
                                     shape = RoundedCornerShape(14.dp),
                                     border = BorderStroke(1.dp, VaultCyan.copy(alpha = 0.5f)),
                                     modifier = Modifier
@@ -571,8 +671,10 @@ fun VaultUnlockScreen(
                             TextButton(
                                 onClick = {
                                     inRecoveryMode = true
+                                    confirmPassword = ""
                                     errorText = null
                                 },
+                                enabled = !isWorking,
                                 modifier = Modifier.align(Alignment.CenterHorizontally)
                             ) {
                                 Text("Forgot password? Use Recovery Key", color = VaultGold)
