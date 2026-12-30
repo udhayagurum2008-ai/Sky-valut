@@ -16,6 +16,8 @@ class VaultCacheManager(context: Context) {
     private val appContext = context.applicationContext
     private val previewCacheDir: File = File(appContext.cacheDir, "skyvault_previews").apply { mkdirs() }
     private val mediaCacheDir: File = File(appContext.cacheDir, "skyvault_media_cache").apply { mkdirs() }
+    private val encStagingDir: File = File(appContext.cacheDir, "skyvault_enc_staging").apply { mkdirs() }
+    private val sharedExportsDir: File = File(appContext.cacheDir, "shared_exports").apply { mkdirs() }
     private val coilCacheDir: File = File(appContext.cacheDir, "image_cache")
 
     fun previewFileFor(cacheKey: String, fileName: String): File {
@@ -32,6 +34,41 @@ class VaultCacheManager(context: Context) {
     fun mediaCacheDir(): File {
         mediaCacheDir.mkdirs()
         return mediaCacheDir
+    }
+
+    fun encStagingFile(name: String): File {
+        encStagingDir.mkdirs()
+        val safe = name.replace(Regex("[^a-zA-Z0-9._-]"), "_").take(80)
+        return File(encStagingDir, safe)
+    }
+
+    fun sharedExportFile(fileName: String): File {
+        sharedExportsDir.mkdirs()
+        val safe = fileName.replace(Regex("[\\\\/:*?\"<>|]"), "_").take(120).ifBlank { "shared_file" }
+        return File(sharedExportsDir, safe)
+    }
+
+    /**
+     * Immediately purges all decrypted preview images, PDFs, media buffers, Coil memory/disk cache,
+     * and temporary FileProvider share exports whenever the vault locks.
+     */
+    fun wipeDecryptedTempFilesSync() {
+        runCatching {
+            val loader = Coil.imageLoader(appContext)
+            loader.memoryCache?.clear()
+            loader.diskCache?.clear()
+        }
+        listOf(previewCacheDir, mediaCacheDir, sharedExportsDir, encStagingDir, coilCacheDir).forEach { dir ->
+            if (dir.exists()) {
+                dir.walkBottomUp().forEach { f ->
+                    if (f != dir) safeDeleteInsideCacheDir(f)
+                }
+            }
+        }
+        previewCacheDir.mkdirs()
+        mediaCacheDir.mkdirs()
+        sharedExportsDir.mkdirs()
+        encStagingDir.mkdirs()
     }
 
     fun touch(file: File) {
@@ -65,31 +102,16 @@ class VaultCacheManager(context: Context) {
     }
 
     /**
-     * Clears all preview, media, and Coil image caches and returns total bytes freed.
+     * Clears all preview, media, staging, export, and Coil image caches and returns total bytes freed.
      */
     suspend fun clearAllCaches(): Long = withContext(Dispatchers.IO) {
         val before = collectManagedCacheFiles().sumOf { it.length() }
-        runCatching {
-            val loader = Coil.imageLoader(appContext)
-            loader.memoryCache?.clear()
-            loader.diskCache?.clear()
-        }
-        listOf(previewCacheDir, mediaCacheDir, coilCacheDir).forEach { dir ->
-            if (dir.exists()) {
-                dir.walkBottomUp().forEach { f ->
-                    if (f != dir) {
-                        safeDeleteInsideCacheDir(f)
-                    }
-                }
-            }
-        }
-        previewCacheDir.mkdirs()
-        mediaCacheDir.mkdirs()
+        wipeDecryptedTempFilesSync()
         before
     }
 
     private fun collectManagedCacheFiles(): List<File> {
-        val roots = listOf(previewCacheDir, mediaCacheDir, coilCacheDir)
+        val roots = listOf(previewCacheDir, mediaCacheDir, encStagingDir, sharedExportsDir, coilCacheDir)
         val result = mutableListOf<File>()
         for (root in roots) {
             if (!root.exists()) continue

@@ -1,11 +1,13 @@
 <?xml version="1.0" encoding="utf-8"?>
 <data-extraction-rules>
     <cloud-backup>
-        <exclude domain="sharedpref" path="skyvault_b2_secure_creds.xml" />
-        <exclude domain="sharedpref" path="skyvault_b2_multipart_resume.xml" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
     </cloud-backup>
     <device-transfer>
-        <exclude domain="sharedpref" path="skyvault_b2_secure_creds.xml" />
-        <exclude domain="sharedpref" path="skyvault_b2_multipart_resume.xml" />
+        <exclude domain="sharedpref" path="." />
+        <exclude domain="file" path="." />
+        <exclude domain="database" path="." />
     </device-transfer>
 </data-extraction-rules>

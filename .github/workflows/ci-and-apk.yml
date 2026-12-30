@@ -1,0 +1,73 @@
+name: Android CI & Single APK Release
+
+on:
+  push:
+    branches: [ main, "feat/**" ]
+    tags: [ "v*" ]
+  pull_request:
+    branches: [ main ]
+
+permissions:
+  contents: write
+
+jobs:
+  android-build-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Gradle cache
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Make gradlew executable
+        run: chmod +x gradlew
+
+      - name: Run unit tests, lint, and build APK
+        run: ./gradlew testDebugUnitTest lintDebug assembleDebug --stacktrace
+
+      - name: Rename single downloadable APK
+        id: apk
+        run: |
+          SRC_APK="app/build/outputs/apk/debug/app-debug.apk"
+          if [ ! -f "$SRC_APK" ]; then
+            echo "APK not found at $SRC_APK"
+            exit 1
+          fi
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            VER="${GITHUB_REF#refs/tags/}"
+            OUT_APK="SkyVault-${VER}.apk"
+          else
+            OUT_APK="SkyVault-v2.0.0.apk"
+          fi
+          cp "$SRC_APK" "$OUT_APK"
+          echo "apk_path=$OUT_APK" >> "$GITHUB_OUTPUT"
+          ls -lh "$OUT_APK"
+
+      - name: Upload single APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SkyVault-APK
+          path: ${{ steps.apk.outputs.apk_path }}
+          retention-days: 30
+
+      - name: Publish single-APK GitHub Release on version tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF#refs/tags/}"
+          APK_FILE="${{ steps.apk.outputs.apk_path }}"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" "$APK_FILE" --clobber
+          else
+            gh release create "$TAG" "$APK_FILE" \
+              --title "SkyVault ${TAG} — Zero-Knowledge Multi-Cloud Vault" \
+              --notes "### Direct Single APK Download\nTap **\`${APK_FILE}\`** below to install SkyVault.\n\n#### What's New in ${TAG}\n- **Zero-Knowledge Client-Side Encryption (SKV2)**: Chunked 4 MB \`AES-256-GCM\` encryption on-device before upload with PBKDF2 (210k) Master Password + 24-character Recovery Key.\n- **Zero Outside Access**: Opaque \`vault/v2/<uuid>.enc\` cloud keys, encrypted metadata manifest (\`index_v2.enc\`), public share URLs disabled, \`FLAG_SECURE\` screenshot blocking enabled by default, hardware Biometric Unlock, auto-lock cache wiping, and \`allowBackup=false\`.\n- **Multi-Cloud Free Pool (38 GB Safe Cap)**: Oracle Cloud (19 GB safe / 20 GB free) + Backblaze B2 (9.5 GB safe / 10 GB free) + Cloudflare R2 (9.5 GB safe / 10 GB free) with automatic headroom routing and R2/OCI/B2 S3 compatibility fixes.\n- **Smart Auto-Organizer**: 100% on-device sorting into IDs & Official Docs, Bills & Receipts, Scans, Work & Study, Photos/YYYY-MM, Videos, Audio, and Archives + SHA-256 duplicate finder.\n- **Luxury Visuals & Custom Logo**: Bespoke shield-cloud glass vault icon, Android 13+ monochrome themed icon, counter-rotating vault dial splash animation, and obsidian midnight glass UI."
+          fi

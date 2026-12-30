@@ -40,6 +40,7 @@ data class VaultItem(
     val isFavourite: Boolean = false,
     val isTrashed: Boolean = false,
     val trashedDaysLeft: Int = 30,
+    val trashedAtMs: Long? = null,
     val thumbnailRes: Int? = null,
     val localUri: String? = null,
     val remoteThumbnailUrl: String? = null,
@@ -49,7 +50,12 @@ data class VaultItem(
     val shareLink: ShareLinkInfo? = null,
     val b2VersionsCount: Int = 1,
     val b2ObjectKey: String? = null,
-    val b2ThumbnailKey: String? = null
+    val b2ThumbnailKey: String? = null,
+    val cloudProvider: com.example.data.CloudProvider = com.example.data.CloudProvider.LOCAL_VAULT,
+    val smartCategory: String? = null,
+    val contentSha256: String? = null,
+    val encryptedSizeBytes: Long = sizeBytes,
+    val isZeroKnowledgeEncrypted: Boolean = true
 ) {
     val isFolder: Boolean get() = type == VaultFileType.FOLDER
     val isPreviewable: Boolean get() = !isFolder
@@ -76,7 +82,9 @@ data class UploadTransfer(
     val parentFolderId: String? = null,
     val localUri: String? = null,
     val mimeType: String = "application/octet-stream",
-    val errorMessage: String? = null
+    val errorMessage: String? = null,
+    val phaseLabel: String = "Encrypting (AES-256-GCM)",
+    val targetProviderLabel: String = ""
 ) {
     val progress: Float
         get() = if (totalBytes <= 0L) 0f else (uploadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f)
@@ -121,12 +129,14 @@ sealed interface AppScreen {
     data class Main(val tab: MainTab = MainTab.HOME) : AppScreen
     data object Trash : AppScreen
     data object CloudAccount : AppScreen
+    data object SecurityCenter : AppScreen
+    data object SmartInsights : AppScreen
     data class Preview(val fileIds: List<String>, val initialIndex: Int) : AppScreen
 }
 
 data class StorageSummary(
     val usedBytes: Long,
-    val limitBytes: Long = ONE_TB_BYTES,
+    val limitBytes: Long = SAFE_MULTI_CLOUD_POOL_BYTES,
     val photosBytes: Long,
     val videosBytes: Long,
     val documentsBytes: Long,
@@ -135,17 +145,19 @@ data class StorageSummary(
     val photosCount: Int,
     val videosCount: Int,
     val documentsCount: Int,
-    val audioCount: Int
+    val audioCount: Int,
+    val encryptedCount: Int = 0
 ) {
     val usedFraction: Float
-        get() = (usedBytes.toDouble() / limitBytes.toDouble()).toFloat().coerceIn(0f, 1f)
+        get() = if (limitBytes <= 0L) 0f else (usedBytes.toDouble() / limitBytes.toDouble()).toFloat().coerceIn(0f, 1f)
 
     val remainingBytes: Long
         get() = (limitBytes - usedBytes).coerceAtLeast(0L)
 
     companion object {
         const val ONE_GB_BYTES: Long = 1_000_000_000L
-        const val ONE_TB_BYTES: Long = 1_000L * ONE_GB_BYTES // 1000 GB decimal limit
+        const val ONE_TB_BYTES: Long = 1_000L * ONE_GB_BYTES
+        const val SAFE_MULTI_CLOUD_POOL_BYTES: Long = 38_000_000_000L // Oracle 19 + B2 9.5 + R2 9.5 GB
     }
 }
 

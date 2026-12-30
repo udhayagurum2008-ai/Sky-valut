@@ -79,11 +79,14 @@ fun SettingsScreen(
     onMoveInternalFilesToCloud: () -> Unit,
     onOpenTrash: () -> Unit,
     onSignOut: () -> Unit,
+    onOpenSecurityCenter: () -> Unit = {},
+    onOpenSmartInsights: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = SkyVaultTheme.colors
     val summary = state.storageSummary
     val migration = state.migrationProgress
+    val connectedCount = state.cloudAccounts.values.count { it.enabled && it.isComplete }
     val cacheUsageFraction = (state.localCacheBytes.toFloat() / VaultCacheManager.MAX_CACHE_BYTES.toFloat())
         .coerceIn(0f, 1f)
 
@@ -107,39 +110,35 @@ fun SettingsScreen(
                 )
             }
 
-            // Authenticated Google Profile Card
+            // Zero-Knowledge Vault Status Card
             item(key = "settings_profile") {
-                GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
+                    accentBorder = com.example.ui.theme.VaultGold.copy(alpha = 0.45f),
+                    onClick = onOpenSecurityCenter
+                ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .padding(18.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Box(
-                            modifier = Modifier
-                                .size(56.dp)
-                                .clip(CircleShape)
-                                .background(Brush.linearGradient(listOf(VaultIndigo, VaultCyan))),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = state.user.initials,
-                                style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
-                                color = Color.White
-                            )
-                        }
+                        com.example.ui.components.SkyVaultBrandEmblem(
+                            modifier = Modifier.size(56.dp),
+                            cornerRadius = 16.dp
+                        )
                         Spacer(modifier = Modifier.width(14.dp))
                         Column(modifier = Modifier.weight(1f)) {
                             Text(
-                                text = state.user.displayName,
-                                style = MaterialTheme.typography.titleMedium,
+                                text = "Zero-Knowledge Vault",
+                                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onSurface
                             )
                             Text(
-                                text = state.user.email,
+                                text = "Key ID: ${state.keyFingerprint ?: "Active"} • AES-256-GCM",
                                 style = MaterialTheme.typography.bodySmall,
-                                color = colors.mutedText
+                                color = com.example.ui.theme.VaultGold
                             )
                             Spacer(modifier = Modifier.height(6.dp))
                             Surface(
@@ -159,22 +158,75 @@ fun SettingsScreen(
                                     )
                                     Spacer(modifier = Modifier.width(5.dp))
                                     Text(
-                                        text = "Google Auth • ${VaultFormatters.formatGbNumber(summary.usedBytes)} / 1000 GB",
+                                        text = "${VaultFormatters.formatGbNumber(summary.usedBytes)} / ${VaultFormatters.formatGbNumber(summary.limitBytes)} GB safe pool",
                                         style = MaterialTheme.typography.labelSmall,
                                         color = colors.success
                                     )
                                 }
                             }
                         }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Open Security Center",
+                            tint = colors.mutedText
+                        )
                     }
                 }
             }
 
-            // Cloud Account (Backblaze B2 S3 Direct Credentials)
+            // Smart Auto-Organizer Shortcut
+            item(key = "settings_smart_organizer") {
+                GlassCard(
+                    modifier = Modifier.fillMaxWidth(),
+                    onClick = onOpenSmartInsights
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(44.dp)
+                                .clip(RoundedCornerShape(12.dp))
+                                .background(com.example.ui.theme.VaultGold.copy(alpha = 0.16f)),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Storage,
+                                contentDescription = null,
+                                tint = com.example.ui.theme.VaultGold,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(14.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Smart Auto-Organizer",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                            Text(
+                                text = "${state.unorganizedFilesCount} unsorted • ${state.insightReport.duplicates.size} duplicate group(s)",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colors.mutedText
+                            )
+                        }
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                            contentDescription = "Open Smart Auto-Organizer",
+                            tint = colors.mutedText
+                        )
+                    }
+                }
+            }
+
+            // Multi-Cloud Pool (Oracle 19 GB + B2 9.5 GB + R2 9.5 GB)
             item(key = "settings_cloud_account") {
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
-                    accentBorder = if (state.isB2Connected) colors.success.copy(alpha = 0.4f) else VaultCyan.copy(alpha = 0.35f),
+                    accentBorder = if (connectedCount > 0) colors.success.copy(alpha = 0.4f) else VaultCyan.copy(alpha = 0.35f),
                     onClick = onOpenCloudAccount
                 ) {
                     Row(
@@ -189,14 +241,14 @@ fun SettingsScreen(
                                 .size(44.dp)
                                 .clip(RoundedCornerShape(12.dp))
                                 .background(
-                                    (if (state.isB2Connected) colors.success else VaultCyan).copy(alpha = 0.16f)
+                                    (if (connectedCount > 0) colors.success else VaultCyan).copy(alpha = 0.16f)
                                 ),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.CloudSync,
                                 contentDescription = null,
-                                tint = if (state.isB2Connected) colors.success else VaultCyan,
+                                tint = if (connectedCount > 0) colors.success else VaultCyan,
                                 modifier = Modifier.size(24.dp)
                             )
                         }
@@ -213,20 +265,20 @@ fun SettingsScreen(
                                 )
                                 Surface(
                                     shape = CircleShape,
-                                    color = (if (state.isB2Connected) colors.success else colors.warning).copy(alpha = 0.16f)
+                                    color = (if (connectedCount > 0) colors.success else colors.warning).copy(alpha = 0.16f)
                                 ) {
                                     Text(
-                                        text = if (state.isB2Connected) "Connected" else "Setup",
+                                        text = if (connectedCount > 0) "$connectedCount/3 Active" else "Local Mode",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (state.isB2Connected) colors.success else colors.warning,
+                                        color = if (connectedCount > 0) colors.success else colors.warning,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
                                     )
                                 }
                             }
                             Spacer(modifier = Modifier.height(3.dp))
                             Text(
-                                text = if (state.b2BucketName.isNotBlank()) {
-                                    "Bucket: ${state.b2BucketName} • Keystore AES-256-GCM"
+                                text = if (connectedCount > 0) {
+                                    state.cloudAccounts.values.filter { it.enabled }.joinToString(" • ") { it.provider.shortName }
                                 } else {
                                     stringResource(id = R.string.settings_cloud_account_subtitle)
                                 },
@@ -236,7 +288,7 @@ fun SettingsScreen(
                         }
                         Icon(
                             imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                            contentDescription = "Open Cloud account settings",
+                            contentDescription = "Open Multi-Cloud Pool settings",
                             tint = colors.mutedText
                         )
                     }
@@ -367,9 +419,9 @@ fun SettingsScreen(
 
                         Text(
                             text = if (hasInternalFiles) {
-                                "Move files saved in SkyVault's private internal app folder to Backblaze B2. Each file is verified via HEAD (HTTP 200 + exact size) before removing SkyVault's internal copy. Gallery, DCIM, and Downloads are never touched."
+                                "Upload your on-device encrypted blobs to your multi-cloud pool (Oracle / B2 / R2). Every blob is HEAD-verified before removing the local copy. Gallery, DCIM, and Downloads are never touched."
                             } else {
-                                "No old files found in SkyVault's private internal folder. All new uploads stream directly to Backblaze B2."
+                                "All encrypted files are synced in your multi-cloud pool. New uploads encrypt locally before routing automatically."
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.mutedText
@@ -420,9 +472,9 @@ fun SettingsScreen(
                                 Spacer(modifier = Modifier.width(8.dp))
                                 Text(
                                     text = if (!state.isB2Connected) {
-                                        "Configure Cloud account first"
+                                        "Connect Oracle / B2 / R2 first"
                                     } else if (migration.isRunning) {
-                                        "Moving files to B2…"
+                                        "Uploading encrypted blobs…"
                                     } else {
                                         "${stringResource(id = R.string.settings_move_to_cloud_cta)} (${state.internalVaultFilesCount})"
                                     },
@@ -552,28 +604,34 @@ fun SettingsScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
+                                .clickable(onClick = onOpenSecurityCenter)
                                 .padding(horizontal = 16.dp, vertical = 14.dp),
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Security,
                                 contentDescription = null,
-                                tint = VaultCyan,
+                                tint = com.example.ui.theme.VaultGold,
                                 modifier = Modifier.size(22.dp)
                             )
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Direct Backblaze B2 Security",
+                                    text = "Zero-Knowledge Security Center",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "AWS SigV4 signed requests • Keystore AES-256-GCM • 6-hour streaming URLs • HEAD size verification",
+                                    text = "AES-256-GCM chunks • Opaque UUID blobs • FLAG_SECURE • Auto-lock",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.mutedText
                                 )
                             }
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Rounded.KeyboardArrowRight,
+                                contentDescription = null,
+                                tint = colors.mutedText
+                            )
                         }
 
                         HorizontalDivider(color = colors.subtleDivider, modifier = Modifier.padding(horizontal = 16.dp))
@@ -593,12 +651,12 @@ fun SettingsScreen(
                             Spacer(modifier = Modifier.width(14.dp))
                             Column(modifier = Modifier.weight(1f)) {
                                 Text(
-                                    text = "Vault Quota",
+                                    text = "Safe Free Pool Quota",
                                     style = MaterialTheme.typography.titleSmall,
                                     color = MaterialTheme.colorScheme.onSurface
                                 )
                                 Text(
-                                    text = "${VaultFormatters.formatGbNumber(summary.usedBytes)} GB used of 1000 GB limit",
+                                    text = "${VaultFormatters.formatGbNumber(summary.usedBytes)} GB used of ${VaultFormatters.formatGbNumber(summary.limitBytes)} GB safe cap",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = colors.mutedText
                                 )
@@ -608,7 +666,7 @@ fun SettingsScreen(
                 }
             }
 
-            // Sign Out
+            // Lock Vault
             item(key = "settings_sign_out") {
                 OutlinedButton(
                     onClick = onSignOut,

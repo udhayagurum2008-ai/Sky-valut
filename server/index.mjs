@@ -54,6 +54,8 @@ const s3 = new S3Client({
   region: process.env.B2_REGION || "us-west-004",
   endpoint: process.env.B2_ENDPOINT,
   forcePathStyle: true,
+  requestChecksumCalculation: "WHEN_REQUIRED",
+  responseChecksumValidation: "WHEN_REQUIRED",
   credentials: {
     accessKeyId: process.env.B2_KEY_ID || "",
     secretAccessKey: process.env.B2_APP_KEY || "",
@@ -173,9 +175,8 @@ app.post("/api/uploads/presign", requireAllowedUser, async (req, res) => {
     }
 
     const fileId = crypto.randomUUID().replace(/-/g, "");
-    const safeName = sanitizeFileName(fileName);
-    const objectKey = `users/${req.user.uid}/${fileId}/${safeName}`;
-    const contentType = typeof mimeType === "string" && mimeType.length <= 128 ? mimeType : "application/octet-stream";
+    const objectKey = `users/${req.user.uid}/vault/v2/${fileId}.enc`;
+    const contentType = "application/octet-stream";
 
     const putUrl = await getSignedUrl(
       s3,
@@ -190,13 +191,13 @@ app.post("/api/uploads/presign", requireAllowedUser, async (req, res) => {
     let thumbnailKey = null;
     let thumbnailPutUrl = null;
     if (includeThumbnail === true) {
-      thumbnailKey = `users/${req.user.uid}/${fileId}/thumb.jpg`;
+      thumbnailKey = `users/${req.user.uid}/vault/v2/${fileId}.th.enc`;
       thumbnailPutUrl = await getSignedUrl(
         s3,
         new PutObjectCommand({
           Bucket: process.env.B2_BUCKET,
           Key: thumbnailKey,
-          ContentType: "image/jpeg",
+          ContentType: "application/octet-stream",
         }),
         { expiresIn: UPLOAD_URL_TTL_SECONDS }
       );
@@ -235,9 +236,8 @@ app.post("/api/uploads/multipart/init", requireAllowedUser, async (req, res) => 
     }
 
     const fileId = crypto.randomUUID().replace(/-/g, "");
-    const safeName = sanitizeFileName(fileName);
-    const objectKey = `users/${req.user.uid}/${fileId}/${safeName}`;
-    const contentType = typeof mimeType === "string" && mimeType.length <= 128 ? mimeType : "application/octet-stream";
+    const objectKey = `users/${req.user.uid}/vault/v2/${fileId}.enc`;
+    const contentType = "application/octet-stream";
 
     const created = await s3.send(
       new CreateMultipartUploadCommand({
@@ -440,8 +440,18 @@ app.post("/api/files/batch-thumbnails", requireAllowedUser, async (req, res) => 
   }
 });
 
-// Helper: remove EVERY B2 object version + delete marker for a single key
+// Helper: remove EVERY B2 object version + delete marker for a single key (or direct delete on R2)
 async function purgeB2ObjectKey(key) {
+  const isR2 = String(process.env.B2_ENDPOINT || "").includes(".r2.cloudflarestorage.com");
+  if (isR2) {
+    await s3.send(
+      new DeleteObjectsCommand({
+        Bucket: process.env.B2_BUCKET,
+        Delete: { Objects: [{ Key: key }], Quiet: true },
+      })
+    );
+    return 1;
+  }
   let deletedVersions = 0;
   let keyMarker;
   let versionIdMarker;

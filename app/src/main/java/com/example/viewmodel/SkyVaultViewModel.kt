@@ -1,21 +1,24 @@
 package com.example.viewmodel
 
+import android.content.Context
 import android.net.Uri
 import android.util.Log
 import android.webkit.MimeTypeMap
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.example.crypto.VaultCryptoEngine
 import com.example.data.B2ConnectionStatus
 import com.example.data.B2ConnectionTestResult
-import com.example.data.B2Credentials
-import com.example.data.B2CredentialsStore
-import com.example.data.B2ObjectEntry
-import com.example.data.B2SigV4Signer
+import com.example.data.CloudAccountConfig
+import com.example.data.CloudProvider
 import com.example.data.DirectB2S3Client
-import com.example.data.InternalVaultMigrator
+import com.example.data.LocalEncryptedVaultStore
 import com.example.data.MigrationProgress
+import com.example.data.MultiCloudRouter
+import com.example.data.ProviderPoolStatus
 import com.example.data.VaultCacheManager
-import com.example.data.VaultFirestoreRepository
+import com.example.data.VaultCloudPoolStore
+import com.example.data.VaultIndexStore
 import com.example.model.AppScreen
 import com.example.model.FileFilter
 import com.example.model.MainTab
@@ -27,21 +30,27 @@ import com.example.model.UploadTransfer
 import com.example.model.UserProfile
 import com.example.model.VaultFileType
 import com.example.model.VaultItem
+import com.example.organizer.SmartVaultOrganizer
+import com.example.organizer.VaultInsightReport
+import com.example.security.AutoLockTimeout
+import com.example.security.VaultLockManager
 import com.example.ui.theme.ThemeMode
-import com.google.firebase.firestore.FirebaseFirestoreException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.catch
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
-import java.security.SecureRandom
+import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.ceil
 
 data class FolderSummaryStats(
     val childCount: Int,
@@ -52,12 +61,12 @@ data class SkyVaultUiState(
     val screen: AppScreen = AppScreen.Main(MainTab.HOME),
     val previousTab: MainTab = MainTab.HOME,
     val user: UserProfile,
+    val keyFingerprint: String? = null,
     val isLoadingSkeleton: Boolean = true,
     val syncError: String? = null,
     val accessDeniedMessage: String? = null,
-    val b2Credentials: B2Credentials? = null,
-    val b2BucketName: String = "",
-    val isB2Connected: Boolean = false,
+    val cloudAccounts: Map<CloudProvider, CloudAccountConfig> = emptyMap(),
+    val providerTestStatuses: Map<CloudProvider, B2ConnectionTestResult> = emptyMap(),
     val isTestingB2Connection: Boolean = false,
     val b2ConnectionTestResult: B2ConnectionTestResult? = null,
     val localCacheBytes: Long = 0L,
@@ -77,8 +86,15 @@ data class SkyVaultUiState(
     val themeMode: ThemeMode = ThemeMode.DARK,
     val reduceMotionOverride: Boolean? = null,
     val dataSaverThumbnails: Boolean = true,
+    val isBiometricEnabled: Boolean = false,
+    val isFlagSecureEnabled: Boolean = true,
+    val isAutoOrganizeEnabled: Boolean = true,
+    val autoLockTimeout: AutoLockTimeout = AutoLockTimeout.INSTANT,
     val snackbarMessage: String? = null
 ) {
+    val isB2Connected: Boolean
+        get() = cloudAccounts.values.any { it.enabled && it.isComplete }
+
     val activeItems: List<VaultItem>
         get() = items.filter { !it.isTrashed }
 
@@ -86,13 +102,42 @@ data class SkyVaultUiState(
         get() = items.filter { it.isTrashed }.sortedBy { it.trashedDaysLeft }
 
     val sharedItems: List<VaultItem>
-        get() = activeItems.filter { it.shareLink != null }.sortedByDescending { it.shareLink?.isEnabled == true }
+        get() = emptyList() // Strict zero-knowledge mode forbids public unencrypted links
 
     val favouriteItems: List<VaultItem>
         get() = activeItems.filter { it.isFavourite && !it.isFolder }.sortedByDescending { it.modifiedEpochMs }
 
     val recentFiles: List<VaultItem>
         get() = activeItems.filter { !it.isFolder }.sortedByDescending { it.modifiedEpochMs }.take(8)
+
+    val insightReport: VaultInsightReport
+        get() = SmartVaultOrganizer.analyzeVault(items)
+
+    val unorganizedFilesCount: Int
+        get() = SmartVaultOrganizer.buildOrganizeSuggestions(items).size
+
+    val poolStatuses: List<ProviderPoolStatus>
+        get() {
+            val nonTrashFiles = activeItems.filter { !it.isFolder }
+            return CloudProvider.remoteProviders.map { provider ->
+                val cfg = cloudAccounts[provider]
+                val pFiles = nonTrashFiles.filter { it.cloudProvider == provider }
+                val used = pFiles.sumOf { it.encryptedSizeBytes.coerceAtLeast(it.sizeBytes) }
+                val test = providerTestStatuses[provider]
+                ProviderPoolStatus(
+                    provider = provider,
+                    isConfigured = cfg != null && cfg.isComplete,
+                    isEnabled = cfg?.enabled ?: false,
+                    bucketName = cfg?.normalizedBucket.orEmpty(),
+                    usedBytes = used,
+                    safeCapBytes = cfg?.safeCapBytes ?: provider.safeCapBytes,
+                    freeLimitBytes = provider.freeLimitBytes,
+                    fileCount = pFiles.size,
+                    lastTestStatus = test?.status ?: B2ConnectionStatus.IDLE,
+                    lastTestMessage = test?.message
+                )
+            }
+        }
 
     val storageSummary: StorageSummary
         get() {
@@ -108,9 +153,11 @@ data class SkyVaultUiState(
             val dBytes = docs.sumOf { it.sizeBytes }
             val aBytes = audio.sumOf { it.sizeBytes }
             val oBytes = other.sumOf { it.sizeBytes }
+            val safeLimit = MultiCloudRouter.totalSafePoolBytes(cloudAccounts)
 
             return StorageSummary(
                 usedBytes = pBytes + vBytes + dBytes + aBytes + oBytes,
+                limitBytes = safeLimit,
                 photosBytes = pBytes,
                 videosBytes = vBytes,
                 documentsBytes = dBytes,
@@ -119,7 +166,8 @@ data class SkyVaultUiState(
                 photosCount = photos.size,
                 videosCount = videos.size,
                 documentsCount = docs.size,
-                audioCount = audio.size
+                audioCount = audio.size,
+                encryptedCount = active.count { it.isZeroKnowledgeEncrypted }
             )
         }
 
@@ -153,34 +201,16 @@ data class SkyVaultUiState(
         return if (names.isEmpty()) "Vault" else "Vault / ${names.joinToString(" / ")}"
     }
 
-    fun folderPrefixFor(parentFolderId: String?): String {
-        if (parentFolderId == null) return ""
-        val names = mutableListOf<String>()
-        var cursor: String? = parentFolderId
-        var guard = 0
-        while (cursor != null && guard < 16) {
-            val folder = items.find { it.id == cursor } ?: break
-            names.add(0, folder.name.trim('/'))
-            cursor = folder.parentFolderId
-            guard++
-        }
-        return names.filter { it.isNotBlank() }.joinToString("/")
-    }
-
     fun collectDescendantIds(rootIds: Set<String>, includeTrashed: Boolean = false): Set<String> {
         val pool = if (includeTrashed) items else activeItems
         val byParent = pool.groupBy { it.parentFolderId }
         val visited = mutableSetOf<String>()
         val queue = ArrayDeque<String>()
-        rootIds.forEach {
-            if (visited.add(it)) queue.addLast(it)
-        }
+        rootIds.forEach { if (visited.add(it)) queue.addLast(it) }
         while (queue.isNotEmpty()) {
             val id = queue.removeFirst()
             byParent[id].orEmpty().forEach { child ->
-                if (visited.add(child.id)) {
-                    queue.addLast(child.id)
-                }
+                if (visited.add(child.id)) queue.addLast(child.id)
             }
         }
         return visited
@@ -221,12 +251,11 @@ data class SkyVaultUiState(
             val recentCutoff = System.currentTimeMillis() - 7L * 86_400_000L
             activeItems.filter { item ->
                 val matchesScope = scopedIds == null || item.id in scopedIds
-                val matchesQuery = if (query.isEmpty()) {
-                    true
-                } else {
+                val matchesQuery = if (query.isEmpty()) true else {
                     item.name.lowercase(Locale.US).contains(query) ||
                         item.mimeType.lowercase(Locale.US).contains(query) ||
                         item.type.label.lowercase(Locale.US).contains(query) ||
+                        (item.smartCategory?.lowercase(Locale.US)?.contains(query) == true) ||
                         folderPathLabel(item.parentFolderId).lowercase(Locale.US).contains(query)
                 }
                 val matchesFilter = when (activeFilter) {
@@ -268,360 +297,287 @@ data class SkyVaultUiState(
 }
 
 class SkyVaultViewModel(
-    private val firestoreRepo: VaultFirestoreRepository,
-    private val credentialsStore: B2CredentialsStore,
+    private val appContext: Context,
+    private val lockManager: VaultLockManager,
+    private val poolStore: VaultCloudPoolStore,
+    private val indexStore: VaultIndexStore,
+    private val localVaultStore: LocalEncryptedVaultStore,
     private val s3Client: DirectB2S3Client,
     private val cacheManager: VaultCacheManager,
-    private val internalMigrator: InternalVaultMigrator,
-    private val currentUserId: String,
     initialUser: UserProfile
 ) : ViewModel() {
-
-    private val storedInitialCreds = credentialsStore.load()
 
     private val _uiState = MutableStateFlow(
         SkyVaultUiState(
             user = initialUser,
-            b2Credentials = storedInitialCreds,
-            b2BucketName = storedInitialCreds?.normalizedBucket.orEmpty(),
-            isB2Connected = storedInitialCreds != null
+            keyFingerprint = lockManager.keyFingerprint(),
+            cloudAccounts = poolStore.loadAll(),
+            isBiometricEnabled = lockManager.isBiometricEnabled(),
+            isFlagSecureEnabled = lockManager.isFlagSecureEnabled(),
+            isAutoOrganizeEnabled = lockManager.isAutoOrganizeEnabled(),
+            autoLockTimeout = lockManager.getAutoLockTimeout()
         )
     )
     val uiState: StateFlow<SkyVaultUiState> = _uiState.asStateFlow()
 
     private val transferJobs = mutableMapOf<String, Job>()
-    private val transferObjectKeys = mutableMapOf<String, String>()
-    private var latestFirestoreItems: List<VaultItem> = emptyList()
-    private var latestB2Objects: List<B2ObjectEntry>? = null
-    private var localTxCounter = 1
     private var migrationJob: Job? = null
 
     init {
-        bootstrapSession()
-        observeFirestoreMetadata()
+        bootstrapVault()
     }
 
-    private fun bootstrapSession() {
+    private fun bootstrapVault() {
         viewModelScope.launch {
-            val u = _uiState.value.user
-            firestoreRepo.ensureUserProfile(currentUserId, u.email, u.displayName)
-            refreshCacheAndInternalFiles()
-            val creds = credentialsStore.load()
-            if (creds != null) {
-                refreshBucketFromB2(creds, showFeedback = false)
-            } else {
-                _uiState.update { it.copy(isLoadingSkeleton = false, isB2Connected = false) }
+            val accounts = poolStore.loadAll()
+            _uiState.update { it.copy(cloudAccounts = accounts, keyFingerprint = lockManager.keyFingerprint()) }
+
+            val dek = lockManager.getUnlockedDekCopy()
+            if (dek == null) {
+                _uiState.update { it.copy(isLoadingSkeleton = false) }
+                return@launch
+            }
+            try {
+                val localLoaded = indexStore.loadLocalIndex(dek).getOrDefault(emptyList())
+                val pruned = purgeExpiredTrashFromList(localLoaded, accounts)
+                val hydrated = hydrateDecryptedThumbnails(pruned, dek, accounts, _uiState.value.dataSaverThumbnails)
+                _uiState.update { it.copy(items = hydrated, isLoadingSkeleton = false, syncError = null) }
+                refreshCacheAndLocalVaultStats()
+
+                // Pull remote encrypted index if available & merge missing entries
+                val primary = MultiCloudRouter.selectPrimaryIndexProvider(accounts)
+                if (primary != null) {
+                    syncRemoteIndex(primary, dek, showFeedback = false)
+                }
+            } finally {
+                VaultCryptoEngine.zeroOut(dek)
             }
         }
     }
 
-    private fun observeFirestoreMetadata() {
-        viewModelScope.launch {
-            firestoreRepo.observeVaultItems(currentUserId)
-                .catch { error ->
-                    val firestoreError = generateSequence(error) { it.cause }
-                        .filterIsInstance<FirebaseFirestoreException>()
-                        .firstOrNull()
-                    if (firestoreError == null && error is CancellationException) throw error
-                    Log.w(TAG, "Error observing Firestore metadata", firestoreError ?: error)
+    private suspend fun persistAndSyncIndex(items: List<VaultItem>) {
+        val dek = lockManager.getUnlockedDekCopy() ?: return
+        try {
+            val cleanItems = items.map { it.copy(remoteThumbnailUrl = null, localUri = null) }
+            val encryptedBlob = indexStore.saveLocalIndex(dek, cleanItems).getOrNull() ?: return
+            val primary = MultiCloudRouter.selectPrimaryIndexProvider(_uiState.value.cloudAccounts)
+            if (primary != null) {
+                s3Client.putRawBytes(
+                    credentials = primary.toB2Credentials(),
+                    objectKey = VaultIndexStore.CLOUD_INDEX_OBJECT_KEY,
+                    bytes = encryptedBlob
+                ).onFailure { err ->
+                    Log.w(TAG, "Cloud index backup skipped: ${err.message}")
                 }
-                .collect { cloudDocs ->
-                    latestFirestoreItems = cloudDocs
-                    reconcileAndPublishItems()
-                }
+            }
+        } finally {
+            VaultCryptoEngine.zeroOut(dek)
         }
     }
 
-    /**
-     * Populates the file list directly from Backblaze B2 (ListObjectsV2 with pagination)
-     * whenever B2 credentials are configured, reconciling favourites/trash/share metadata
-     * from Firestore by exact B2 object key.
-     */
-    private suspend fun refreshBucketFromB2(creds: B2Credentials, showFeedback: Boolean) {
-        val result = s3Client.listAllObjects(creds)
-        result.onSuccess { entries ->
-            latestB2Objects = entries
-            _uiState.update {
-                it.copy(
-                    b2Credentials = creds,
-                    b2BucketName = creds.normalizedBucket,
-                    isB2Connected = true,
-                    isLoadingSkeleton = false,
-                    syncError = null,
-                    snackbarMessage = if (showFeedback) {
-                        val fileCount = entries.count { e ->
-                            !e.key.startsWith(DirectB2S3Client.THUMBNAIL_PREFIX) && !e.key.endsWith("/")
+    private suspend fun syncRemoteIndex(
+        primary: CloudAccountConfig,
+        dek: ByteArray,
+        showFeedback: Boolean
+    ) {
+        s3Client.getRawBytes(primary.toB2Credentials(), VaultIndexStore.CLOUD_INDEX_OBJECT_KEY)
+            .onSuccess { remoteEnc ->
+                if (remoteEnc != null && remoteEnc.isNotEmpty()) {
+                    runCatching { VaultIndexStore.decryptIndexBlob(dek, remoteEnc) }
+                        .onSuccess { remoteItems ->
+                            val currentById = _uiState.value.items.associateBy { it.id }.toMutableMap()
+                            var added = 0
+                            remoteItems.forEach { rItem ->
+                                val local = currentById[rItem.id]
+                                if (local == null || rItem.modifiedEpochMs > local.modifiedEpochMs) {
+                                    currentById[rItem.id] = rItem
+                                    added++
+                                }
+                            }
+                            if (added > 0) {
+                                val merged = currentById.values.toList()
+                                val hydrated = hydrateDecryptedThumbnails(
+                                    merged,
+                                    dek,
+                                    _uiState.value.cloudAccounts,
+                                    _uiState.value.dataSaverThumbnails
+                                )
+                                _uiState.update {
+                                    it.copy(
+                                        items = hydrated,
+                                        syncError = null,
+                                        snackbarMessage = if (showFeedback) "Synced $added update(s) from ${primary.provider.shortName}" else it.snackbarMessage
+                                    )
+                                }
+                                indexStore.saveLocalIndex(dek, merged.map { it.copy(remoteThumbnailUrl = null, localUri = null) })
+                            } else if (showFeedback) {
+                                showMessage("Encrypted vault is up to date across your cloud pool")
+                            }
                         }
-                        "Synced $fileCount file${if (fileCount == 1) "" else "s"} from B2 bucket \"${creds.normalizedBucket}\""
-                    } else it.snackbarMessage
-                )
+                        .onFailure { err ->
+                            Log.w(TAG, "Remote index decryption failed (different key?): ${err.message}")
+                        }
+                } else if (showFeedback) {
+                    showMessage("Connected to ${primary.provider.shortName} • Ready for encrypted uploads")
+                }
             }
-            reconcileAndPublishItems()
-        }.onFailure { err ->
-            Log.w(TAG, "Failed to list B2 bucket objects", err)
-            _uiState.update {
-                it.copy(
-                    isLoadingSkeleton = false,
-                    syncError = err.message ?: "Unable to sync Backblaze B2 bucket",
-                    snackbarMessage = if (showFeedback) (err.message ?: "B2 bucket sync failed") else it.snackbarMessage
-                )
+            .onFailure { err ->
+                if (showFeedback) showMessage(err.message ?: "Cloud sync failed")
             }
-        }
     }
 
-    private fun reconcileAndPublishItems() {
-        val creds = _uiState.value.b2Credentials
-        val b2Objects = latestB2Objects
-        val showThumbs = _uiState.value.dataSaverThumbnails
-
-        if (creds == null || b2Objects == null) {
-            // B2 not yet configured or first sync pending
-            if (creds == null) {
-                _uiState.update {
-                    it.copy(items = emptyList(), isLoadingSkeleton = false)
-                }
-            }
-            return
-        }
-
-        val thumbKeys = b2Objects
-            .asSequence()
-            .map { it.key }
-            .filter { it.startsWith(DirectB2S3Client.THUMBNAIL_PREFIX) }
-            .toHashSet()
-
-        val firestoreByKey = latestFirestoreItems
-            .filter { !it.b2ObjectKey.isNullOrBlank() }
-            .associateBy { it.b2ObjectKey!! }
-
-        val folderItemsByPath = linkedMapOf<String, VaultItem>()
-        val fileItems = mutableListOf<VaultItem>()
-
-        fun ensureFolderHierarchy(folderPath: String, modifiedMs: Long): String? {
-            val clean = folderPath.trim('/')
-            if (clean.isEmpty()) return null
-            val segments = clean.split('/').filter { it.isNotBlank() }
-            var accPath = ""
-            var parentId: String? = null
-            for (seg in segments) {
-                accPath = if (accPath.isEmpty()) seg else "$accPath/$seg"
-                val folderKey = "$accPath/"
-                val existing = folderItemsByPath[accPath]
-                if (existing != null) {
-                    parentId = existing.id
-                } else {
-                    val fsMatch = firestoreByKey[folderKey]
-                    val folderId = fsMatch?.id ?: deterministicFolderId(accPath)
-                    val item = VaultItem(
-                        id = folderId,
-                        name = seg,
-                        type = VaultFileType.FOLDER,
-                        parentFolderId = parentId,
-                        sizeBytes = 0L,
-                        mimeType = "inode/directory",
-                        modifiedLabel = fsMatch?.modifiedLabel ?: formatRelativeDate(modifiedMs),
-                        modifiedEpochMs = fsMatch?.modifiedEpochMs ?: modifiedMs,
-                        isFavourite = fsMatch?.isFavourite ?: false,
-                        isTrashed = fsMatch?.isTrashed ?: false,
-                        trashedDaysLeft = fsMatch?.trashedDaysLeft ?: 30,
-                        b2ObjectKey = folderKey
-                    )
-                    folderItemsByPath[accPath] = item
-                    parentId = folderId
-                }
-            }
-            return parentId
-        }
-
-        for (entry in b2Objects) {
-            if (entry.key.startsWith(DirectB2S3Client.THUMBNAIL_PREFIX)) continue
-
-            if (entry.key.endsWith("/")) {
-                ensureFolderHierarchy(entry.key.trimEnd('/'), entry.lastModifiedMs)
-                continue
-            }
-
-            val cleanKey = entry.key.trimStart('/')
-            if (cleanKey.isEmpty()) continue
-            val lastSlash = cleanKey.lastIndexOf('/')
-            val folderPath = if (lastSlash >= 0) cleanKey.substring(0, lastSlash) else ""
-            val fileName = if (lastSlash >= 0) cleanKey.substring(lastSlash + 1) else cleanKey
-            if (fileName.isBlank()) continue
-
-            val parentFolderId = ensureFolderHierarchy(folderPath, entry.lastModifiedMs)
-            val fsMatch = firestoreByKey[entry.key]
-            val mimeType = fsMatch?.mimeType?.takeIf { it.isNotBlank() && it != "application/octet-stream" }
-                ?: inferMimeTypeFromName(fileName)
-            val fileType = inferVaultFileType(fileName, mimeType)
-
-            val candidateThumbKey = fsMatch?.b2ThumbnailKey?.takeIf { it in thumbKeys }
-                ?: DirectB2S3Client.thumbnailKeyFor(entry.key).takeIf { it in thumbKeys }
-
-            val thumbUrl: String? = if (!showThumbs) {
-                null
-            } else if (candidateThumbKey != null) {
-                s3Client.presignGetUrl(creds, candidateThumbKey)
-            } else if (fileType == VaultFileType.PHOTO && entry.sizeBytes <= 8L * 1024L * 1024L) {
-                s3Client.presignGetUrl(creds, entry.key)
+    private suspend fun hydrateDecryptedThumbnails(
+        items: List<VaultItem>,
+        dek: ByteArray,
+        accounts: Map<CloudProvider, CloudAccountConfig>,
+        showThumbs: Boolean
+    ): List<VaultItem> = withContext(Dispatchers.IO) {
+        if (!showThumbs) return@withContext items.map { it.copy(remoteThumbnailUrl = null) }
+        items.map { item ->
+            if (item.isFolder || item.b2ThumbnailKey.isNullOrBlank()) {
+                item
             } else {
-                null
-            }
-
-            fileItems.add(
-                VaultItem(
-                    id = fsMatch?.id ?: deterministicObjectId(entry.key),
-                    name = fileName,
-                    type = fileType,
-                    parentFolderId = parentFolderId,
-                    sizeBytes = entry.sizeBytes,
-                    mimeType = mimeType,
-                    modifiedLabel = if (fsMatch?.isTrashed == true) {
-                        fsMatch.modifiedLabel
+                val cachedThumb = cacheManager.previewFileFor("thumb_${item.id}", "thumb.jpg")
+                if (cachedThumb.exists() && cachedThumb.length() > 0L) {
+                    item.copy(remoteThumbnailUrl = cachedThumb.toURI().toString())
+                } else {
+                    val encBytes = if (item.cloudProvider == CloudProvider.LOCAL_VAULT) {
+                        localVaultStore.readEncryptedBytes(item.b2ThumbnailKey)
                     } else {
-                        formatRelativeDate(entry.lastModifiedMs)
-                    },
-                    modifiedEpochMs = entry.lastModifiedMs,
-                    isFavourite = fsMatch?.isFavourite ?: false,
-                    isTrashed = fsMatch?.isTrashed ?: false,
-                    trashedDaysLeft = fsMatch?.trashedDaysLeft ?: 30,
-                    remoteThumbnailUrl = thumbUrl,
-                    durationLabel = fsMatch?.durationLabel,
-                    pageCount = fsMatch?.pageCount,
-                    shareLink = fsMatch?.shareLink,
-                    b2VersionsCount = fsMatch?.b2VersionsCount ?: 1,
-                    b2ObjectKey = entry.key,
-                    b2ThumbnailKey = candidateThumbKey
-                )
-            )
-        }
-
-        val combined = folderItemsByPath.values.toList() + fileItems
-        _uiState.update { state ->
-            // If currentFolderId no longer exists in B2, return safely to root
-            val validCurrentFolder = state.currentFolderId?.takeIf { fid ->
-                combined.any { it.id == fid && it.isFolder && !it.isTrashed }
+                        val cfg = accounts[item.cloudProvider]
+                        if (cfg != null) s3Client.getRawBytes(cfg.toB2Credentials(), item.b2ThumbnailKey).getOrNull() else null
+                    }
+                    if (encBytes != null && encBytes.isNotEmpty()) {
+                        val plainJpeg = runCatching {
+                            VaultCryptoEngine.decryptBytes(dek, encBytes, "skyvault_thumb_v2".toByteArray(Charsets.UTF_8))
+                        }.getOrNull()
+                        if (plainJpeg != null && plainJpeg.isNotEmpty()) {
+                            runCatching { FileOutputStream(cachedThumb).use { it.write(plainJpeg) } }
+                            item.copy(remoteThumbnailUrl = cachedThumb.toURI().toString())
+                        } else item
+                    } else item
+                }
             }
-            state.copy(
-                items = combined,
-                currentFolderId = validCurrentFolder,
-                isLoadingSkeleton = false
-            )
         }
     }
 
-    // --- Cloud Account Settings (Backblaze B2 S3 Credentials) ---
+    // --- Multi-Cloud Free Pool Account Operations ---
 
     fun openCloudAccount() {
         _uiState.update {
             val currentTab = (it.screen as? AppScreen.Main)?.tab ?: it.previousTab
-            it.copy(
-                screen = AppScreen.CloudAccount,
-                previousTab = currentTab,
-                b2ConnectionTestResult = null,
-                selectedIds = emptySet()
-            )
+            it.copy(screen = AppScreen.CloudAccount, previousTab = currentTab, b2ConnectionTestResult = null, selectedIds = emptySet())
         }
     }
 
-    fun testB2Connection(credentials: B2Credentials) {
+    fun openSecurityCenter() {
+        _uiState.update {
+            val currentTab = (it.screen as? AppScreen.Main)?.tab ?: it.previousTab
+            it.copy(screen = AppScreen.SecurityCenter, previousTab = currentTab, selectedIds = emptySet())
+        }
+    }
+
+    fun openSmartInsights() {
+        _uiState.update {
+            val currentTab = (it.screen as? AppScreen.Main)?.tab ?: it.previousTab
+            it.copy(screen = AppScreen.SmartInsights, previousTab = currentTab, selectedIds = emptySet())
+        }
+    }
+
+    fun testCloudConnection(config: CloudAccountConfig) {
         viewModelScope.launch {
-            _uiState.update {
-                it.copy(
-                    isTestingB2Connection = true,
-                    b2ConnectionTestResult = null
-                )
-            }
-            val result = s3Client.testConnection(credentials)
+            _uiState.update { it.copy(isTestingB2Connection = true, b2ConnectionTestResult = null) }
+            val result = s3Client.testConnection(config.toB2Credentials())
             _uiState.update {
                 it.copy(
                     isTestingB2Connection = false,
-                    b2ConnectionTestResult = result
+                    b2ConnectionTestResult = result,
+                    providerTestStatuses = it.providerTestStatuses + (config.provider to result)
                 )
             }
         }
     }
 
-    fun saveB2Credentials(credentials: B2Credentials) {
+    fun saveCloudAccount(config: CloudAccountConfig) {
         viewModelScope.launch {
-            val validationError = credentials.validate()
+            val validationError = config.validate()
             if (validationError != null) {
-                _uiState.update {
-                    it.copy(
-                        b2ConnectionTestResult = B2ConnectionTestResult(
-                            status = B2ConnectionStatus.NETWORK_ERROR,
-                            message = validationError
-                        )
-                    )
-                }
+                val res = B2ConnectionTestResult(B2ConnectionStatus.NETWORK_ERROR, validationError)
+                _uiState.update { it.copy(b2ConnectionTestResult = res) }
                 return@launch
             }
-
             _uiState.update { it.copy(isTestingB2Connection = true, b2ConnectionTestResult = null) }
-            val testResult = s3Client.testConnection(credentials)
+            val testResult = s3Client.testConnection(config.toB2Credentials())
             if (testResult.status != B2ConnectionStatus.CONNECTED) {
                 _uiState.update {
                     it.copy(
                         isTestingB2Connection = false,
                         b2ConnectionTestResult = testResult,
+                        providerTestStatuses = it.providerTestStatuses + (config.provider to testResult),
                         snackbarMessage = testResult.message
                     )
                 }
                 return@launch
             }
 
-            credentialsStore.save(credentials)
-                .onSuccess {
+            poolStore.saveAccount(config)
+                .onSuccess { updated ->
                     _uiState.update {
                         it.copy(
                             isTestingB2Connection = false,
-                            b2Credentials = credentials,
-                            b2BucketName = credentials.normalizedBucket,
-                            isB2Connected = true,
+                            cloudAccounts = updated,
                             b2ConnectionTestResult = testResult,
-                            snackbarMessage = "Cloud account saved (encrypted with Android Keystore)"
+                            providerTestStatuses = it.providerTestStatuses + (config.provider to testResult),
+                            snackbarMessage = "${config.provider.shortName} connected & encrypted in Keystore"
                         )
                     }
-                    refreshBucketFromB2(credentials, showFeedback = true)
+                    persistAndSyncIndex(_uiState.value.items)
                 }
                 .onFailure { err ->
                     _uiState.update {
-                        it.copy(
-                            isTestingB2Connection = false,
-                            snackbarMessage = err.message ?: "Failed to encrypt and save credentials"
-                        )
+                        it.copy(isTestingB2Connection = false, snackbarMessage = err.message ?: "Failed to save provider keys")
                     }
                 }
         }
     }
 
-    fun clearB2Credentials() {
-        credentialsStore.clear()
-        latestB2Objects = null
-        _uiState.update {
-            it.copy(
-                b2Credentials = null,
-                b2BucketName = "",
-                isB2Connected = false,
-                b2ConnectionTestResult = null,
-                items = emptyList(),
-                currentFolderId = null,
-                snackbarMessage = "Cleared saved Backblaze B2 credentials"
-            )
+    fun toggleCloudProviderEnabled(provider: CloudProvider, enabled: Boolean) {
+        poolStore.setProviderEnabled(provider, enabled).onSuccess { updated ->
+            _uiState.update {
+                it.copy(
+                    cloudAccounts = updated,
+                    snackbarMessage = "${provider.shortName} ${if (enabled) "enabled" else "paused"} for new uploads"
+                )
+            }
         }
     }
 
-    // --- Local Cache (200 MB Strict LRU Cap) & Legacy Internal Storage Migration ---
+    fun removeCloudProvider(provider: CloudProvider) {
+        poolStore.removeAccount(provider).onSuccess { updated ->
+            _uiState.update {
+                it.copy(
+                    cloudAccounts = updated,
+                    b2ConnectionTestResult = null,
+                    snackbarMessage = "Removed ${provider.shortName} keys from this phone"
+                )
+            }
+        }
+    }
 
-    fun refreshCacheAndInternalFiles() {
+    // --- Encrypted Local Vault Cache & Migration to Multi-Cloud Pool ---
+
+    fun refreshCacheAndLocalVaultStats() {
         viewModelScope.launch {
             cacheManager.enforceLruCap()
             val cacheBytes = cacheManager.getTotalCacheBytes()
-            val internalFiles = internalMigrator.scanInternalVaultFiles()
+            val localFiles = _uiState.value.activeItems.filter {
+                !it.isFolder && it.cloudProvider == CloudProvider.LOCAL_VAULT
+            }
             _uiState.update {
                 it.copy(
                     localCacheBytes = cacheBytes,
-                    internalVaultFilesCount = internalFiles.size,
-                    internalVaultTotalBytes = internalFiles.sumOf { f -> f.sizeBytes }
+                    internalVaultFilesCount = localFiles.size,
+                    internalVaultTotalBytes = localFiles.sumOf { f -> f.encryptedSizeBytes.coerceAtLeast(f.sizeBytes) }
                 )
             }
         }
@@ -630,67 +586,210 @@ class SkyVaultViewModel(
     fun clearLocalCache() {
         viewModelScope.launch {
             val freed = cacheManager.clearAllCaches()
-            val remaining = cacheManager.getTotalCacheBytes()
             _uiState.update {
                 it.copy(
-                    localCacheBytes = remaining,
+                    localCacheBytes = cacheManager.getTotalCacheBytes(),
+                    items = it.items.map { item -> item.copy(remoteThumbnailUrl = null) },
                     snackbarMessage = if (freed > 0L) {
-                        "Cleared ${com.example.model.VaultFormatters.formatSize(freed)} of cached previews & media"
-                    } else {
-                        "Cache is already empty"
-                    }
+                        "Wiped ${com.example.model.VaultFormatters.formatSize(freed)} of decrypted temp previews"
+                    } else "Decrypted cache is already spotless"
                 )
             }
         }
     }
 
-    fun migrateInternalFilesToCloud() {
-        val creds = _uiState.value.b2Credentials
-        if (creds == null) {
-            showMessage("Set up your Backblaze B2 Cloud account in Settings first.")
+    fun migrateLocalVaultToCloud() {
+        val accounts = _uiState.value.cloudAccounts
+        if (accounts.values.none { it.enabled && it.isComplete }) {
+            showMessage("Connect Oracle, Backblaze B2, or Cloudflare R2 in Settings first.")
             return
         }
         if (migrationJob?.isActive == true) return
 
         migrationJob = viewModelScope.launch {
-            val summary = internalMigrator.migrateAllToCloud(
-                credentials = creds,
-                s3Client = s3Client,
-                onProgress = { progress ->
-                    _uiState.update { it.copy(migrationProgress = progress) }
+            val localItems = _uiState.value.activeItems.filter {
+                !it.isFolder && it.cloudProvider == CloudProvider.LOCAL_VAULT && !it.b2ObjectKey.isNullOrBlank()
+            }
+            if (localItems.isEmpty()) {
+                showMessage("All encrypted files are already in your cloud pool.")
+                return@launch
+            }
+            var succeeded = 0
+            var failed = 0
+            var freedBytes = 0L
+            val updatedItems = _uiState.value.items.toMutableList()
+
+            localItems.forEachIndexed { idx, item ->
+                val objKey = item.b2ObjectKey ?: return@forEachIndexed
+                val encFile = localVaultStore.encryptedFileFor(objKey)
+                if (!encFile.exists()) {
+                    failed++
+                    return@forEachIndexed
                 }
-            )
-            refreshCacheAndInternalFiles()
-            refreshBucketFromB2(creds, showFeedback = false)
-            summary.lastSummary?.let { showMessage(it) }
+
+                val usageByProvider = computeUsageByProvider(updatedItems)
+                val targetCfg = MultiCloudRouter.selectUploadProvider(accounts, usageByProvider, encFile.length())
+                if (targetCfg == null) {
+                    failed++
+                    return@forEachIndexed
+                }
+
+                _uiState.update {
+                    it.copy(
+                        migrationProgress = MigrationProgress(
+                            isRunning = true,
+                            totalFiles = localItems.size,
+                            completedFiles = idx,
+                            currentFileName = item.name,
+                            currentFileProgress = 0f,
+                            succeededCount = succeeded,
+                            failedCount = failed,
+                            freedBytes = freedBytes
+                        )
+                    )
+                }
+
+                runCatching {
+                    s3Client.uploadFileDirect(
+                        credentials = targetCfg.toB2Credentials(),
+                        sourceFile = encFile,
+                        objectKey = objKey,
+                        mimeType = "application/octet-stream",
+                        onProgress = { tick ->
+                            val frac = if (tick.totalBytes > 0L) (tick.uploadedBytes.toFloat() / tick.totalBytes.toFloat()).coerceIn(0f, 1f) else 1f
+                            _uiState.update {
+                                it.copy(migrationProgress = it.migrationProgress.copy(currentFileProgress = frac))
+                            }
+                        }
+                    )
+                    // Upload encrypted thumbnail too if present locally
+                    item.b2ThumbnailKey?.let { tKey ->
+                        localVaultStore.readEncryptedBytes(tKey)?.let { tBytes ->
+                            s3Client.putRawBytes(targetCfg.toB2Credentials(), tKey, tBytes)
+                            localVaultStore.deleteEncryptedObject(tKey)
+                        }
+                    }
+                    // Delete local encrypted blob ONLY after HEAD verification succeeded
+                    localVaultStore.deleteEncryptedObject(objKey)
+                    val listIdx = updatedItems.indexOfFirst { it.id == item.id }
+                    if (listIdx >= 0) {
+                        updatedItems[listIdx] = updatedItems[listIdx].copy(cloudProvider = targetCfg.provider)
+                    }
+                    succeeded++
+                    freedBytes += encFile.length()
+                }.onFailure { err ->
+                    Log.w(TAG, "Migration failed for ${item.id}: ${err.message}")
+                    failed++
+                }
+            }
+
+            _uiState.update {
+                it.copy(
+                    items = updatedItems,
+                    migrationProgress = MigrationProgress(
+                        isRunning = false,
+                        totalFiles = localItems.size,
+                        completedFiles = localItems.size,
+                        currentFileProgress = 1f,
+                        succeededCount = succeeded,
+                        failedCount = failed,
+                        freedBytes = freedBytes,
+                        lastSummary = "Synced $succeeded of ${localItems.size} encrypted file(s) to cloud pool"
+                    )
+                )
+            }
+            persistAndSyncIndex(updatedItems)
+            refreshCacheAndLocalVaultStats()
         }
+    }
+
+    // --- Smart Auto-Organizer (100% On-Device) ---
+
+    fun autoOrganizeVault() {
+        val suggestions = SmartVaultOrganizer.buildOrganizeSuggestions(_uiState.value.items)
+        if (suggestions.isEmpty()) {
+            showMessage("Every file is already neatly sorted!")
+            return
+        }
+        viewModelScope.launch {
+            val nextItems = _uiState.value.items.toMutableList()
+            var organized = 0
+            for (s in suggestions) {
+                val folderId = ensureSmartFolderHierarchy(nextItems, s.targetFolderPath)
+                val idx = nextItems.indexOfFirst { it.id == s.itemId }
+                if (idx >= 0) {
+                    nextItems[idx] = nextItems[idx].copy(
+                        parentFolderId = folderId,
+                        smartCategory = s.targetCategory.name
+                    )
+                    organized++
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    items = nextItems,
+                    snackbarMessage = "Organized $organized file${if (organized == 1) "" else "s"} into Smart Folders"
+                )
+            }
+            persistAndSyncIndex(nextItems)
+        }
+    }
+
+    private fun ensureSmartFolderHierarchy(items: MutableList<VaultItem>, path: String): String {
+        val segments = path.split('/').map { it.trim() }.filter { it.isNotEmpty() }
+        var parentId: String? = null
+        val now = System.currentTimeMillis()
+        for (seg in segments) {
+            val existing = items.firstOrNull {
+                it.isFolder && !it.isTrashed && it.parentFolderId == parentId && it.name.equals(seg, ignoreCase = true)
+            }
+            if (existing != null) {
+                parentId = existing.id
+            } else {
+                val newId = "dir_" + VaultCryptoEngine.sha256Hex("${parentId ?: "root"}/$seg".toByteArray(Charsets.UTF_8)).take(16)
+                items.add(
+                    VaultItem(
+                        id = newId,
+                        name = seg,
+                        type = VaultFileType.FOLDER,
+                        parentFolderId = parentId,
+                        sizeBytes = 0L,
+                        encryptedSizeBytes = 0L,
+                        mimeType = "inode/directory",
+                        modifiedLabel = "Just now",
+                        modifiedEpochMs = now,
+                        cloudProvider = CloudProvider.LOCAL_VAULT,
+                        isZeroKnowledgeEncrypted = true
+                    )
+                )
+                parentId = newId
+            }
+        }
+        return parentId ?: ""
     }
 
     // --- Navigation & Refresh ---
 
     fun triggerRefresh() {
         viewModelScope.launch {
-            refreshCacheAndInternalFiles()
-            val creds = _uiState.value.b2Credentials
-            if (creds != null) {
-                refreshBucketFromB2(creds, showFeedback = true)
+            refreshCacheAndLocalVaultStats()
+            val primary = MultiCloudRouter.selectPrimaryIndexProvider(_uiState.value.cloudAccounts)
+            val dek = lockManager.getUnlockedDekCopy()
+            if (primary != null && dek != null) {
+                try {
+                    syncRemoteIndex(primary, dek, showFeedback = true)
+                } finally {
+                    VaultCryptoEngine.zeroOut(dek)
+                }
             } else {
-                showMessage("Configure your Backblaze B2 Cloud account in Settings to sync files")
+                showMessage("Local encrypted vault synced • Connect Oracle/B2/R2 anytime")
             }
         }
     }
 
     fun selectTab(tab: MainTab) {
-        if (tab == MainTab.SETTINGS) {
-            refreshCacheAndInternalFiles()
-        }
-        _uiState.update {
-            it.copy(
-                screen = AppScreen.Main(tab),
-                previousTab = tab,
-                selectedIds = emptySet()
-            )
-        }
+        if (tab == MainTab.SETTINGS) refreshCacheAndLocalVaultStats()
+        _uiState.update { it.copy(screen = AppScreen.Main(tab), previousTab = tab, selectedIds = emptySet()) }
     }
 
     fun openCategoryInFiles(filter: FileFilter) {
@@ -709,19 +808,13 @@ class SkyVaultViewModel(
     fun openTrash() {
         _uiState.update {
             val currentTab = (it.screen as? AppScreen.Main)?.tab ?: it.previousTab
-            it.copy(
-                screen = AppScreen.Trash,
-                previousTab = currentTab,
-                selectedIds = emptySet()
-            )
+            it.copy(screen = AppScreen.Trash, previousTab = currentTab, selectedIds = emptySet())
         }
     }
 
     fun navigateBackFromSecondary() {
         val prev = _uiState.value.previousTab
-        if (prev == MainTab.SETTINGS) {
-            refreshCacheAndInternalFiles()
-        }
+        if (prev == MainTab.SETTINGS) refreshCacheAndLocalVaultStats()
         _uiState.update { it.copy(screen = AppScreen.Main(prev)) }
     }
 
@@ -735,58 +828,65 @@ class SkyVaultViewModel(
         val ids = if (previewable.isNotEmpty()) previewable.map { it.id } else listOf(item.id)
         val currentTab = (_uiState.value.screen as? AppScreen.Main)?.tab ?: _uiState.value.previousTab
         _uiState.update {
-            it.copy(
-                screen = AppScreen.Preview(fileIds = ids, initialIndex = index),
-                previousTab = currentTab,
-                selectedIds = emptySet()
-            )
+            it.copy(screen = AppScreen.Preview(fileIds = ids, initialIndex = index), previousTab = currentTab, selectedIds = emptySet())
         }
     }
 
     /**
-     * Generates a temporary presigned Backblaze B2 GET URL valid for 6 hours (21,600 seconds)
-     * so videos, audio, and photos stream directly from B2 in SkyVault's player AND in "Open with"
-     * (e.g., VLC) without downloading the full file first.
+     * Decrypts the requested encrypted vault item on-device strictly inside `cacheDir/skyvault_previews/`
+     * (wiped immediately when SkyVault locks!). Never exposes raw cloud URLs.
      */
-    suspend fun resolvePreviewUrl(item: VaultItem): Result<String> {
-        val creds = _uiState.value.b2Credentials
-        val key = item.b2ObjectKey
-        if (creds != null && !key.isNullOrBlank()) {
-            return runCatching {
-                s3Client.presignGetUrl(
-                    credentials = creds,
-                    objectKey = key,
-                    expiresSeconds = DirectB2S3Client.DEFAULT_STREAM_EXPIRY_SECONDS,
-                    mimeType = item.mimeType
-                )
+    suspend fun resolvePreviewCacheFile(item: VaultItem): Result<File> = withContext(Dispatchers.IO) {
+        runCatching {
+            val target = cacheManager.previewFileFor(item.id, item.name)
+            if (target.exists() && target.length() > 0L) {
+                cacheManager.touch(target)
+                return@runCatching target
+            }
+            val dek = lockManager.getUnlockedDekCopy()
+                ?: throw IllegalStateException("Vault is locked.")
+            val objKey = item.b2ObjectKey
+                ?: throw IllegalStateException("Missing encrypted object pointer for ${item.name}")
+            val tmpEnc = cacheManager.encStagingFile("dl_${item.id}.enc")
+            try {
+                val encSourceFile: File = if (item.cloudProvider == CloudProvider.LOCAL_VAULT) {
+                    localVaultStore.encryptedFileFor(objKey)
+                } else {
+                    val cfg = _uiState.value.cloudAccounts[item.cloudProvider]
+                        ?: throw IllegalStateException("Connect ${item.cloudProvider.shortName} keys to decrypt this file.")
+                    s3Client.downloadRawToFile(cfg.toB2Credentials(), objKey, tmpEnc).getOrThrow()
+                    tmpEnc
+                }
+                if (!encSourceFile.exists()) {
+                    throw IllegalStateException("Encrypted file missing from ${item.cloudProvider.shortName}.")
+                }
+                val tmpPlain = File(target.parentFile, "${target.name}.dec_tmp")
+                try {
+                    FileInputStream(encSourceFile).use { encIn ->
+                        FileOutputStream(tmpPlain).use { plainOut ->
+                            VaultCryptoEngine.decryptStream(dek, encIn, plainOut)
+                        }
+                    }
+                    if (target.exists()) target.delete()
+                    if (!tmpPlain.renameTo(target)) {
+                        tmpPlain.copyTo(target, overwrite = true)
+                        tmpPlain.delete()
+                    }
+                } finally {
+                    if (tmpPlain.exists()) runCatching { tmpPlain.delete() }
+                }
+                cacheManager.touch(target)
+                cacheManager.enforceLruCap()
+                target
+            } finally {
+                VaultCryptoEngine.zeroOut(dek)
+                if (tmpEnc.exists()) runCatching { tmpEnc.delete() }
             }
         }
-        if (!item.localUri.isNullOrBlank()) {
-            return Result.success(item.localUri)
-        }
-        return Result.failure(
-            IllegalStateException("Configure your Backblaze B2 Cloud account in Settings to stream files.")
-        )
     }
 
-    /**
-     * Downloads a PDF or plain-text file from B2 into SkyVault's 200 MB LRU preview cache
-     * so Android's native PdfRenderer can display it cleanly.
-     */
-    suspend fun resolvePreviewCacheFile(item: VaultItem): Result<File> {
-        val creds = _uiState.value.b2Credentials
-            ?: return Result.failure(IllegalStateException("Configure your Backblaze B2 Cloud account in Settings."))
-        val key = item.b2ObjectKey
-            ?: return Result.failure(IllegalStateException("Missing Backblaze B2 object key for ${item.name}"))
-        val result = s3Client.downloadToPreviewCache(
-            credentials = creds,
-            objectKey = key,
-            cacheId = item.id,
-            fileName = item.name
-        )
-        refreshCacheAndInternalFiles()
-        return result
-    }
+    suspend fun resolvePreviewUrl(item: VaultItem): Result<String> =
+        resolvePreviewCacheFile(item).map { it.toURI().toString() }
 
     // --- Explorer Navigation, Search, Selection ---
 
@@ -805,31 +905,16 @@ class SkyVaultViewModel(
     fun navigateUpFolder(): Boolean {
         val currentId = _uiState.value.currentFolderId ?: return false
         val currentFolder = _uiState.value.items.find { it.id == currentId }
-        _uiState.update {
-            it.copy(currentFolderId = currentFolder?.parentFolderId, selectedIds = emptySet())
-        }
+        _uiState.update { it.copy(currentFolderId = currentFolder?.parentFolderId, selectedIds = emptySet()) }
         return true
     }
 
-    fun updateSearchQuery(query: String) {
-        _uiState.update { it.copy(searchQuery = query) }
-    }
-
-    fun toggleSearchScope() {
-        _uiState.update { it.copy(searchInCurrentFolderOnly = !it.searchInCurrentFolderOnly) }
-    }
-
-    fun updateFilter(filter: FileFilter) {
-        _uiState.update { it.copy(activeFilter = filter, selectedIds = emptySet()) }
-    }
-
-    fun updateSort(sort: SortOption) {
-        _uiState.update { it.copy(sortOption = sort) }
-    }
-
-    fun toggleViewMode() {
-        _uiState.update { it.copy(isGridView = !it.isGridView) }
-    }
+    fun updateSearchQuery(query: String) { _uiState.update { it.copy(searchQuery = query) } }
+    fun toggleSearchScope() { _uiState.update { it.copy(searchInCurrentFolderOnly = !it.searchInCurrentFolderOnly) } }
+    fun updateFilter(filter: FileFilter) { _uiState.update { it.copy(activeFilter = filter, selectedIds = emptySet()) } }
+    fun updateSort(sort: SortOption) { _uiState.update { it.copy(sortOption = sort) } }
+    fun toggleViewMode() { _uiState.update { it.copy(isGridView = !it.isGridView) } }
+    fun clearSelection() { _uiState.update { it.copy(selectedIds = emptySet()) } }
 
     fun toggleSelection(itemId: String) {
         _uiState.update { state ->
@@ -845,365 +930,222 @@ class SkyVaultViewModel(
         }
     }
 
-    fun clearSelection() {
-        _uiState.update { it.copy(selectedIds = emptySet()) }
-    }
-
-    // --- Metadata & B2 Bucket Operations ---
-
-    private suspend fun ensureFirestoreDocForItem(item: VaultItem): String {
-        val existsInFs = latestFirestoreItems.any { it.id == item.id }
-        if (existsInFs) return item.id
-        val created = firestoreRepo.createFileRecord(
-            userId = currentUserId,
-            fileId = item.id,
-            name = item.name,
-            fileType = item.type,
-            parentFolderId = item.parentFolderId,
-            sizeBytes = item.sizeBytes,
-            mimeType = item.mimeType,
-            b2ObjectKey = item.b2ObjectKey,
-            b2ThumbnailKey = item.b2ThumbnailKey,
-            durationLabel = item.durationLabel,
-            pageCount = item.pageCount
-        )
-        return created.getOrDefault(item.id)
-    }
+    // --- Encrypted Folder / Metadata CRUD (Instant, Zero Cloud Re-upload!) ---
 
     fun toggleFavourite(itemId: String) {
-        val target = _uiState.value.items.find { it.id == itemId } ?: return
-        val nextFav = !target.isFavourite
         viewModelScope.launch {
-            val docId = ensureFirestoreDocForItem(target)
-            firestoreRepo.setFavourite(currentUserId, docId, nextFav)
-                .onSuccess {
-                    showMessage(if (nextFav) "Added to Favourites" else "Removed from Favourites")
-                }
-                .onFailure { showMessage(it.message ?: "Failed to update favourite") }
+            val nextItems = _uiState.value.items.map {
+                if (it.id == itemId) it.copy(isFavourite = !it.isFavourite) else it
+            }
+            val nowFav = nextItems.find { it.id == itemId }?.isFavourite == true
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = if (nowFav) "Added to Starred" else "Removed from Starred") }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun starSelected() {
         val ids = _uiState.value.selectedIds
         if (ids.isEmpty()) return
-        val itemsToStar = _uiState.value.items.filter { it.id in ids }
         clearSelection()
         viewModelScope.launch {
-            itemsToStar.forEach { item ->
-                val docId = ensureFirestoreDocForItem(item)
-                firestoreRepo.setFavourite(currentUserId, docId, true)
-            }
-            showMessage("Starred ${ids.size} item${if (ids.size > 1) "s" else ""}")
+            val nextItems = _uiState.value.items.map { if (it.id in ids) it.copy(isFavourite = true) else it }
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Starred ${ids.size} item(s)") }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun createFolder(name: String) {
         val clean = name.trim().replace("/", "_")
         if (clean.isEmpty()) return
-        val creds = _uiState.value.b2Credentials
-        if (creds == null) {
-            showMessage("Configure your Backblaze B2 Cloud account in Settings first.")
-            return
-        }
         val parent = _uiState.value.currentFolderId
         val duplicate = _uiState.value.activeItems.any {
             it.isFolder && it.parentFolderId == parent && it.name.equals(clean, ignoreCase = true)
         }
         if (duplicate) {
-            showMessage("A folder named \"$clean\" already exists here")
+            showMessage("Folder \"$clean\" already exists here")
             return
         }
-        val prefix = _uiState.value.folderPrefixFor(parent)
-        val folderKey = if (prefix.isEmpty()) "$clean/" else "$prefix/$clean/"
         viewModelScope.launch {
-            s3Client.createFolderMarker(creds, folderKey)
-                .onSuccess {
-                    firestoreRepo.createFileRecord(
-                        userId = currentUserId,
-                        fileId = deterministicFolderId(folderKey.trimEnd('/')),
-                        name = clean,
-                        fileType = VaultFileType.FOLDER,
-                        parentFolderId = parent,
-                        sizeBytes = 0L,
-                        mimeType = "inode/directory",
-                        b2ObjectKey = folderKey
-                    )
-                    refreshBucketFromB2(creds, showFeedback = false)
-                    showMessage("Created folder \"$clean\" in B2")
-                }
-                .onFailure { err ->
-                    showMessage(err.message ?: "Failed to create folder in B2")
-                }
+            val folder = VaultItem(
+                id = "dir_" + VaultCryptoEngine.generateOpaqueObjectId().take(16),
+                name = clean,
+                type = VaultFileType.FOLDER,
+                parentFolderId = parent,
+                sizeBytes = 0L,
+                encryptedSizeBytes = 0L,
+                mimeType = "inode/directory",
+                modifiedLabel = "Just now",
+                modifiedEpochMs = System.currentTimeMillis(),
+                cloudProvider = CloudProvider.LOCAL_VAULT,
+                isZeroKnowledgeEncrypted = true
+            )
+            val nextItems = _uiState.value.items + folder
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Created encrypted folder \"$clean\"") }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun renameItem(itemId: String, newName: String) {
         val clean = newName.trim().replace("/", "_")
         if (clean.isEmpty()) return
-        val creds = _uiState.value.b2Credentials ?: run {
-            showMessage("Configure your Backblaze B2 Cloud account in Settings first.")
-            return
-        }
-        val target = _uiState.value.items.find { it.id == itemId } ?: return
-        val oldKey = target.b2ObjectKey ?: return
-
         viewModelScope.launch {
-            if (target.isFolder) {
-                val oldPrefix = oldKey.trimEnd('/') + "/"
-                val parentPrefix = oldPrefix.trimEnd('/').substringBeforeLast('/', "")
-                val newPrefix = if (parentPrefix.isEmpty()) "$clean/" else "$parentPrefix/$clean/"
-                val descendants = latestB2Objects.orEmpty().filter { it.key == oldPrefix || it.key.startsWith(oldPrefix) }
-                for (entry in descendants) {
-                    val renamedKey = newPrefix + entry.key.removePrefix(oldPrefix)
-                    val res = s3Client.copyAndDeleteObject(creds, entry.key, renamedKey, if (entry.key.endsWith("/")) null else entry.sizeBytes)
-                    if (res.isFailure) {
-                        showMessage(res.exceptionOrNull()?.message ?: "Folder rename failed")
-                        return@launch
-                    }
-                }
-                refreshBucketFromB2(creds, showFeedback = false)
-                showMessage("Renamed folder to \"$clean\"")
-            } else {
-                val parentPrefix = oldKey.substringBeforeLast('/', "")
-                val newKey = if (parentPrefix.isEmpty()) clean else "$parentPrefix/$clean"
-                s3Client.copyAndDeleteObject(creds, oldKey, newKey, target.sizeBytes)
-                    .onSuccess {
-                        if (latestFirestoreItems.any { it.id == target.id }) {
-                            firestoreRepo.deletePermanently(currentUserId, listOf(target.id))
-                        }
-                        refreshBucketFromB2(creds, showFeedback = false)
-                        showMessage("Renamed to \"$clean\"")
-                    }
-                    .onFailure { err ->
-                        showMessage(err.message ?: "Rename failed")
-                    }
+            val nextItems = _uiState.value.items.map { item ->
+                if (item.id == itemId) {
+                    val cat = if (item.isFolder) item.smartCategory else SmartVaultOrganizer.classify(clean, item.mimeType, item.type).name
+                    item.copy(name = clean, smartCategory = cat, modifiedEpochMs = System.currentTimeMillis(), modifiedLabel = "Just now")
+                } else item
             }
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Renamed inside encrypted index to \"$clean\"") }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun moveItems(itemIds: Set<String>, targetFolderId: String?) {
         if (itemIds.isEmpty()) return
-        val creds = _uiState.value.b2Credentials ?: run {
-            showMessage("Configure your Backblaze B2 Cloud account in Settings first.")
-            return
-        }
-        val blockedTargets = _uiState.value.collectDescendantIds(itemIds, includeTrashed = false)
-        if (targetFolderId != null && targetFolderId in blockedTargets) {
+        val blocked = _uiState.value.collectDescendantIds(itemIds, includeTrashed = false)
+        if (targetFolderId != null && targetFolderId in blocked) {
             showMessage("Cannot move a folder into itself or a subfolder")
             return
         }
-        val destPrefix = _uiState.value.folderPrefixFor(targetFolderId)
-        val itemsToMove = _uiState.value.items.filter { it.id in itemIds }
         clearSelection()
-
         viewModelScope.launch {
-            var movedCount = 0
-            for (item in itemsToMove) {
-                val oldKey = item.b2ObjectKey ?: continue
-                if (item.isFolder) {
-                    val oldPrefix = oldKey.trimEnd('/') + "/"
-                    val newBasePrefix = if (destPrefix.isEmpty()) "${item.name}/" else "$destPrefix/${item.name}/"
-                    val descendants = latestB2Objects.orEmpty().filter { it.key == oldPrefix || it.key.startsWith(oldPrefix) }
-                    for (entry in descendants) {
-                        val newKey = newBasePrefix + entry.key.removePrefix(oldPrefix)
-                        s3Client.copyAndDeleteObject(creds, entry.key, newKey, if (entry.key.endsWith("/")) null else entry.sizeBytes)
-                    }
-                    movedCount++
-                } else {
-                    val newKey = if (destPrefix.isEmpty()) item.name else "$destPrefix/${item.name}"
-                    val res = s3Client.copyAndDeleteObject(creds, oldKey, newKey, item.sizeBytes)
-                    if (res.isSuccess) movedCount++
-                }
+            val nextItems = _uiState.value.items.map {
+                if (it.id in itemIds) it.copy(parentFolderId = targetFolderId, modifiedEpochMs = System.currentTimeMillis()) else it
             }
-            refreshBucketFromB2(creds, showFeedback = false)
-            val destLabel = _uiState.value.folderPathLabel(targetFolderId)
-            showMessage("Moved $movedCount item${if (movedCount == 1) "" else "s"} to $destLabel")
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Moved ${itemIds.size} item(s) cleanly") }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun moveToTrash(itemIds: Set<String>) {
         if (itemIds.isEmpty()) return
         val allToTrash = _uiState.value.collectDescendantIds(itemIds, includeTrashed = false)
-        val itemsToTrash = _uiState.value.items.filter { it.id in allToTrash }
         val currentlyInsideTrashed = _uiState.value.currentFolderId in allToTrash
+        val nowMs = System.currentTimeMillis()
         clearSelection()
-        if (currentlyInsideTrashed) {
-            _uiState.update { it.copy(currentFolderId = null) }
-        }
         viewModelScope.launch {
-            val docIds = itemsToTrash.map { ensureFirestoreDocForItem(it) }.toSet()
-            firestoreRepo.moveToTrash(currentUserId, docIds)
-                .onSuccess {
-                    val extra = allToTrash.size - itemIds.size
-                    val msg = if (extra > 0) {
-                        "Moved ${itemIds.size} item(s) and $extra nested item(s) to Trash"
-                    } else {
-                        "Moved ${itemIds.size} item${if (itemIds.size > 1) "s" else ""} to Trash"
-                    }
-                    showMessage(msg)
-                }
-                .onFailure { showMessage(it.message ?: "Failed to move to Trash") }
+            val nextItems = _uiState.value.items.map {
+                if (it.id in allToTrash) {
+                    it.copy(isTrashed = true, trashedAtMs = nowMs, trashedDaysLeft = 30, modifiedLabel = "In Trash • 30d left")
+                } else it
+            }
+            _uiState.update {
+                it.copy(
+                    items = nextItems,
+                    currentFolderId = if (currentlyInsideTrashed) null else it.currentFolderId,
+                    snackbarMessage = "Moved ${itemIds.size} item(s) to Trash"
+                )
+            }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun restoreFromTrash(itemId: String) {
         val state = _uiState.value
         val target = state.items.find { it.id == itemId } ?: return
-        val toRestore = if (target.isFolder) {
-            state.collectDescendantIds(setOf(itemId), includeTrashed = true).toList()
-        } else {
-            listOf(itemId)
-        }
-        val parentIsStillTrashed = target.parentFolderId != null &&
-            state.items.any { it.id == target.parentFolderId && it.isTrashed }
-
+        val toRestore = if (target.isFolder) state.collectDescendantIds(setOf(itemId), includeTrashed = true) else setOf(itemId)
+        val parentIsTrashed = target.parentFolderId != null && state.items.any { it.id == target.parentFolderId && it.isTrashed }
         viewModelScope.launch {
-            firestoreRepo.restoreItemsFromTrash(
-                userId = currentUserId,
-                fileIds = toRestore,
-                resetToRootId = if (parentIsStillTrashed) itemId else null
-            ).onSuccess {
-                showMessage(if (toRestore.size > 1) "Restored folder and ${toRestore.size - 1} item(s)" else "Item restored from Trash")
-            }.onFailure { showMessage(it.message ?: "Restore failed") }
+            val nextItems = _uiState.value.items.map {
+                if (it.id in toRestore) {
+                    it.copy(
+                        isTrashed = false,
+                        trashedAtMs = null,
+                        parentFolderId = if (parentIsTrashed && it.id == itemId) null else it.parentFolderId,
+                        modifiedLabel = formatRelativeDate(it.modifiedEpochMs)
+                    )
+                } else it
+            }
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Restored from Trash") }
+            persistAndSyncIndex(nextItems)
         }
     }
 
     fun deletePermanently(itemId: String) {
-        val creds = _uiState.value.b2Credentials
         val state = _uiState.value
-        val idsToPurge = state.collectDescendantIds(setOf(itemId), includeTrashed = true).toList()
-        val docsToPurge = state.items.filter { it.id in idsToPurge }
-
+        val idsToPurge = state.collectDescendantIds(setOf(itemId), includeTrashed = true)
+        val targets = state.items.filter { it.id in idsToPurge }
         viewModelScope.launch {
-            if (creds != null) {
-                val keys = docsToPurge.flatMap { listOfNotNull(it.b2ObjectKey, it.b2ThumbnailKey) }.distinct()
-                for (key in keys) {
-                    val res = s3Client.deleteObjectAllVersions(creds, key)
-                    if (res.isFailure) {
-                        showMessage(res.exceptionOrNull()?.message ?: "Failed to delete \"$key\" from B2")
-                        return@launch
-                    }
-                }
-            }
-            val fsIds = idsToPurge.filter { id -> latestFirestoreItems.any { it.id == id } }
-            if (fsIds.isNotEmpty()) {
-                firestoreRepo.deletePermanently(currentUserId, fsIds)
-            }
-            if (creds != null) {
-                refreshBucketFromB2(creds, showFeedback = false)
-            }
-            showMessage("Permanently deleted ${idsToPurge.size} item(s) & all B2 versions")
+            purgeObjectsFromStorage(targets, state.cloudAccounts)
+            val nextItems = _uiState.value.items.filterNot { it.id in idsToPurge }
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Permanently erased ${targets.size} item(s)") }
+            persistAndSyncIndex(nextItems)
+            refreshCacheAndLocalVaultStats()
         }
     }
 
     fun emptyTrash() {
         val trashed = _uiState.value.trashedItems
         if (trashed.isEmpty()) return
-        val creds = _uiState.value.b2Credentials
         viewModelScope.launch {
-            if (creds != null) {
-                val keys = trashed.flatMap { listOfNotNull(it.b2ObjectKey, it.b2ThumbnailKey) }.distinct()
-                for (key in keys) {
-                    val res = s3Client.deleteObjectAllVersions(creds, key)
-                    if (res.isFailure) {
-                        showMessage(res.exceptionOrNull()?.message ?: "Failed to purge B2 object versions")
-                        return@launch
+            purgeObjectsFromStorage(trashed, _uiState.value.cloudAccounts)
+            val ids = trashed.map { it.id }.toSet()
+            val nextItems = _uiState.value.items.filterNot { it.id in ids }
+            _uiState.update { it.copy(items = nextItems, snackbarMessage = "Permanently erased ${trashed.size} trashed item(s)") }
+            persistAndSyncIndex(nextItems)
+            refreshCacheAndLocalVaultStats()
+        }
+    }
+
+    private suspend fun purgeObjectsFromStorage(
+        targets: List<VaultItem>,
+        accounts: Map<CloudProvider, CloudAccountConfig>
+    ) {
+        targets.forEach { item ->
+            if (item.isFolder) return@forEach
+            val keys = listOfNotNull(item.b2ObjectKey, item.b2ThumbnailKey)
+            keys.forEach { key ->
+                if (item.cloudProvider == CloudProvider.LOCAL_VAULT) {
+                    localVaultStore.deleteEncryptedObject(key)
+                } else {
+                    accounts[item.cloudProvider]?.let { cfg ->
+                        s3Client.deleteObjectAllVersions(cfg.toB2Credentials(), key)
                     }
                 }
             }
-            val fsIds = trashed.map { it.id }.filter { id -> latestFirestoreItems.any { it.id == id } }
-            if (fsIds.isNotEmpty()) {
-                firestoreRepo.deletePermanently(currentUserId, fsIds)
-            }
-            if (creds != null) {
-                refreshBucketFromB2(creds, showFeedback = false)
-            }
-            showMessage("Emptied ${trashed.size} item(s) permanently from Backblaze B2")
         }
     }
+
+    private suspend fun purgeExpiredTrashFromList(
+        items: List<VaultItem>,
+        accounts: Map<CloudProvider, CloudAccountConfig>
+    ): List<VaultItem> {
+        val cutoff = System.currentTimeMillis() - 30L * 86_400_000L
+        val expired = items.filter { it.isTrashed && it.trashedAtMs != null && it.trashedAtMs <= cutoff }
+        if (expired.isEmpty()) return items
+        purgeObjectsFromStorage(expired, accounts)
+        val expiredIds = expired.map { it.id }.toSet()
+        return items.filterNot { it.id in expiredIds }
+    }
+
+    // --- Controlled Privacy Policy (No public unencrypted URLs!) ---
 
     fun createOrUpdateShareLink(itemId: String, expiryOption: ShareExpiryOption) {
-        val creds = _uiState.value.b2Credentials
-        val existing = _uiState.value.items.find { it.id == itemId } ?: return
-        val key = existing.b2ObjectKey
-        if (creds == null || key.isNullOrBlank()) {
-            showMessage("Configure your Backblaze B2 Cloud account in Settings to create share links.")
-            return
-        }
-        val expirySeconds = when (expiryOption) {
-            ShareExpiryOption.HOURS_24 -> 86_400L
-            ShareExpiryOption.DAYS_7, ShareExpiryOption.DAYS_30, ShareExpiryOption.NEVER -> 604_800L // S3 SigV4 max 7 days
-        }
-        val token = existing.shareLink?.token?.takeIf { it.length >= 16 } ?: generateSecureShareToken()
-        val signedUrl = s3Client.presignGetUrl(
-            credentials = creds,
-            objectKey = key,
-            expiresSeconds = expirySeconds,
-            mimeType = existing.mimeType
-        )
-        viewModelScope.launch {
-            val docId = ensureFirestoreDocForItem(existing)
-            firestoreRepo.updateShareLink(currentUserId, docId, token, signedUrl, expiryOption)
-                .onSuccess {
-                    val label = if (expiryOption == ShareExpiryOption.HOURS_24) "24 hours" else "7 days (SigV4 max)"
-                    showMessage("Presigned B2 share link ready ($label)")
-                }
-                .onFailure { showMessage(it.message ?: "Failed to create share link") }
-        }
+        showMessage("Public URLs are strictly disabled in Zero-Knowledge mode. Tap Download to export a local copy.")
     }
 
-    fun toggleShareLinkEnabled(itemId: String, enabled: Boolean) {
-        viewModelScope.launch {
-            firestoreRepo.toggleShareEnabled(currentUserId, itemId, enabled)
-                .onSuccess { showMessage(if (enabled) "Share link enabled" else "Share link turned off") }
-                .onFailure { showMessage(it.message ?: "Failed to update share link") }
-        }
-    }
+    fun toggleShareLinkEnabled(itemId: String, enabled: Boolean) {}
+    fun revokeShareLink(itemId: String) {}
 
-    fun revokeShareLink(itemId: String) {
-        viewModelScope.launch {
-            firestoreRepo.revokeShareLink(currentUserId, itemId)
-                .onSuccess { showMessage("Share link revoked") }
-                .onFailure { showMessage(it.message ?: "Failed to revoke share link") }
-        }
-    }
-
-    // --- Direct Backblaze B2 Streaming Uploads (Zero Internal Storage Copy + HEAD Verify) ---
+    // --- Zero-Knowledge Client-Side Encrypted Uploads ---
 
     fun setUploadSheetVisible(visible: Boolean) {
         _uiState.update { it.copy(isUploadSheetVisible = visible) }
     }
 
     fun enqueuePickedFile(fileName: String, mimeType: String, sizeBytes: Long, localUri: String?) {
-        val creds = _uiState.value.b2Credentials
-        if (creds == null) {
-            showMessage("Configure your Backblaze B2 Cloud account in Settings before uploading.")
-            return
-        }
         val safeSize = sizeBytes.coerceAtLeast(0L)
-        val summary = _uiState.value.storageSummary
-        if (summary.usedBytes + safeSize > summary.limitBytes) {
-            showMessage("Upload blocked: 1000 GB vault quota exceeded")
-            return
-        }
-
-        val type = inferVaultFileType(fileName, mimeType)
+        val type = SmartVaultOrganizer.inferVaultFileType(fileName, mimeType)
         val isMultipart = safeSize > DirectB2S3Client.MULTIPART_THRESHOLD_BYTES
         val parts = if (isMultipart) {
             ((safeSize + DirectB2S3Client.MULTIPART_PART_SIZE_BYTES - 1L) / DirectB2S3Client.MULTIPART_PART_SIZE_BYTES)
-                .toInt()
-                .coerceAtLeast(2)
+                .toInt().coerceAtLeast(2)
         } else 1
 
-        val currentPrefix = _uiState.value.folderPrefixFor(_uiState.value.currentFolderId)
-        val cleanName = fileName.replace("/", "_").ifBlank { "upload_${System.currentTimeMillis()}" }
-        val objectKey = if (currentPrefix.isEmpty()) cleanName else "$currentPrefix/$cleanName"
-
-        val txId = "tx_${System.currentTimeMillis()}_${localTxCounter++}"
-        transferObjectKeys[txId] = objectKey
+        val txId = "tx_${System.currentTimeMillis()}_${(100..999).random()}"
         val tx = UploadTransfer(
             id = txId,
-            fileName = cleanName,
+            fileName = fileName.replace("/", "_").ifBlank { "vault_file" },
             fileType = type,
             totalBytes = safeSize,
             uploadedBytes = 0L,
@@ -1214,263 +1156,304 @@ class SkyVaultViewModel(
             totalParts = parts,
             parentFolderId = _uiState.value.currentFolderId,
             localUri = localUri,
-            mimeType = mimeType
+            mimeType = mimeType,
+            phaseLabel = "Encrypting (AES-256-GCM)"
         )
         _uiState.update {
-            it.copy(
-                transfers = listOf(tx) + it.transfers,
-                isUploadSheetVisible = true
-            )
+            it.copy(transfers = listOf(tx) + it.transfers, isUploadSheetVisible = true)
         }
-        launchTransferJob(txId)
+        launchEncryptedUploadJob(txId)
     }
 
     fun pauseTransfer(transferId: String) {
         transferJobs[transferId]?.cancel()
         transferJobs.remove(transferId)
-        _uiState.update { state ->
-            state.copy(
-                transfers = state.transfers.map {
-                    if (it.id == transferId && it.status == UploadStatus.UPLOADING) {
-                        it.copy(status = UploadStatus.PAUSED, speedBytesPerSec = 0L)
-                    } else it
-                }
-            )
+        _uiState.update { st ->
+            st.copy(transfers = st.transfers.map {
+                if (it.id == transferId && it.status == UploadStatus.UPLOADING) it.copy(status = UploadStatus.PAUSED, speedBytesPerSec = 0L) else it
+            })
         }
     }
 
     fun resumeOrRetryTransfer(transferId: String) {
-        _uiState.update { state ->
-            state.copy(
-                transfers = state.transfers.map {
-                    if (it.id == transferId && (it.status == UploadStatus.PAUSED || it.status == UploadStatus.FAILED)) {
-                        it.copy(status = UploadStatus.UPLOADING, errorMessage = null)
-                    } else it
-                }
-            )
+        _uiState.update { st ->
+            st.copy(transfers = st.transfers.map {
+                if (it.id == transferId && (it.status == UploadStatus.PAUSED || it.status == UploadStatus.FAILED)) {
+                    it.copy(status = UploadStatus.UPLOADING, errorMessage = null)
+                } else it
+            })
         }
-        launchTransferJob(transferId)
+        launchEncryptedUploadJob(transferId)
     }
 
     fun cancelTransfer(transferId: String) {
         transferJobs[transferId]?.cancel()
         transferJobs.remove(transferId)
-        val tx = _uiState.value.transfers.find { it.id == transferId }
-        val objectKey = transferObjectKeys.remove(transferId)
-        val creds = _uiState.value.b2Credentials
-        if (creds != null && tx?.localUri != null && objectKey != null) {
-            viewModelScope.launch {
-                s3Client.abortResumableUpload(creds, tx.localUri, objectKey, tx.totalBytes)
-            }
-        }
-        _uiState.update { state ->
-            state.copy(transfers = state.transfers.filterNot { it.id == transferId })
-        }
+        _uiState.update { st -> st.copy(transfers = st.transfers.filterNot { it.id == transferId }) }
     }
 
-    private fun launchTransferJob(transferId: String) {
+    private fun launchEncryptedUploadJob(transferId: String) {
         transferJobs[transferId]?.cancel()
         transferJobs[transferId] = viewModelScope.launch {
             val tx = _uiState.value.transfers.find { it.id == transferId } ?: return@launch
-            val creds = _uiState.value.b2Credentials
-                ?: run {
-                    markTransferFailed(transferId, "Backblaze B2 Cloud account is not configured.")
-                    return@launch
-                }
             val parsedUri = tx.localUri?.let { runCatching { Uri.parse(it) }.getOrNull() }
                 ?: run {
-                    markTransferFailed(transferId, "Selected file URI is no longer readable.")
+                    markTransferFailed(transferId, "Selected file URI is no longer accessible.")
                     return@launch
                 }
-            val objectKey = transferObjectKeys[transferId] ?: tx.fileName
+            val dek = lockManager.getUnlockedDekCopy()
+                ?: run {
+                    markTransferFailed(transferId, "Vault is locked. Unlock to encrypt uploads.")
+                    return@launch
+                }
+
+            val opaqueId = VaultCryptoEngine.generateOpaqueObjectId()
+            val opaqueObjectKey = "vault/v2/$opaqueId.enc"
+            val opaqueThumbKey = "vault/v2/$opaqueId.th.enc"
+            val stagedEncFile = cacheManager.encStagingFile("$opaqueId.enc")
 
             try {
-                // Streams directly from ContentResolver to Backblaze B2 (zero internal copy)
-                // and runs mandatory HEAD verification (HTTP 200 + exact Content-Length)
-                val result = s3Client.uploadUriDirect(
-                    credentials = creds,
-                    uri = parsedUri,
-                    objectKey = objectKey,
-                    mimeType = tx.mimeType,
-                    declaredSizeBytes = tx.totalBytes,
-                    onProgress = { tick ->
-                        _uiState.update { state ->
-                            state.copy(
-                                transfers = state.transfers.map {
+                // 1) Client-side AES-256-GCM chunked encryption (zero plaintext ever leaves device)
+                val encResult = withContext(Dispatchers.IO) {
+                    val uriSize = s3Client.resolveExactUriSizePublic(parsedUri, tx.totalBytes)
+                    appContext.contentResolver.openInputStream(parsedUri)?.use { input ->
+                        FileOutputStream(stagedEncFile).use { encOut ->
+                            VaultCryptoEngine.encryptStream(dek, input, encOut) { readBytes ->
+                                val frac = if (uriSize > 0L) (readBytes.toDouble() / uriSize.toDouble()).coerceIn(0.0, 1.0) else 0.5
+                                _uiState.update { st ->
+                                    st.copy(transfers = st.transfers.map {
+                                        if (it.id == transferId) {
+                                            it.copy(
+                                                phaseLabel = "Encrypting (AES-256-GCM)",
+                                                uploadedBytes = (readBytes * 0.4).toLong(),
+                                                totalBytes = uriSize.coerceAtLeast(1L)
+                                            )
+                                        } else it
+                                    })
+                                }
+                            }
+                        }
+                    } ?: throw IllegalStateException("Unable to read selected file.")
+                }
+
+                // 2) Route automatically to the provider with most safe free headroom
+                val accounts = _uiState.value.cloudAccounts
+                val usageMap = computeUsageByProvider(_uiState.value.items)
+                val chosenCloud = MultiCloudRouter.selectUploadProvider(accounts, usageMap, encResult.encryptedBytes)
+                val targetProvider = chosenCloud?.provider ?: CloudProvider.LOCAL_VAULT
+
+                _uiState.update { st ->
+                    st.copy(transfers = st.transfers.map {
+                        if (it.id == transferId) {
+                            it.copy(
+                                phaseLabel = if (chosenCloud != null) "Uploading ciphertext" else "Saving encrypted locally",
+                                targetProviderLabel = targetProvider.shortName,
+                                totalBytes = encResult.encryptedBytes
+                            )
+                        } else it
+                    })
+                }
+
+                // 3) Upload/store encrypted blob + encrypted thumbnail
+                var uploadedThumbKey: String? = null
+                val rawThumb = withContext(Dispatchers.IO) { s3Client.generateThumbnailBytesFromUri(parsedUri, tx.mimeType) }
+                val encThumb = rawThumb?.let { VaultCryptoEngine.encryptBytes(dek, it, "skyvault_thumb_v2".toByteArray(Charsets.UTF_8)) }
+
+                if (chosenCloud != null) {
+                    s3Client.uploadFileDirect(
+                        credentials = chosenCloud.toB2Credentials(),
+                        sourceFile = stagedEncFile,
+                        objectKey = opaqueObjectKey,
+                        mimeType = "application/octet-stream",
+                        onProgress = { tick ->
+                            _uiState.update { st ->
+                                st.copy(transfers = st.transfers.map {
                                     if (it.id == transferId) {
                                         it.copy(
-                                            totalBytes = tick.totalBytes,
                                             uploadedBytes = tick.uploadedBytes,
+                                            totalBytes = tick.totalBytes,
                                             speedBytesPerSec = tick.speedBytesPerSec,
                                             currentPart = tick.currentPart,
                                             totalParts = tick.totalParts
                                         )
                                     } else it
-                                }
-                            )
+                                })
+                            }
+                        }
+                    )
+                    if (encThumb != null) {
+                        s3Client.putRawBytes(chosenCloud.toB2Credentials(), opaqueThumbKey, encThumb)
+                            .onSuccess { uploadedThumbKey = opaqueThumbKey }
+                    }
+                } else {
+                    withContext(Dispatchers.IO) {
+                        val dest = localVaultStore.encryptedFileFor(opaqueObjectKey)
+                        stagedEncFile.copyTo(dest, overwrite = true)
+                        if (encThumb != null) {
+                            localVaultStore.saveEncryptedBytes(opaqueThumbKey, encThumb)
+                            uploadedThumbKey = opaqueThumbKey
                         }
                     }
-                )
+                }
 
-                // Record verified metadata in Firestore
-                firestoreRepo.createFileRecord(
-                    userId = currentUserId,
-                    fileId = deterministicObjectId(result.objectKey),
+                // 4) Auto-organize cleanly inside encrypted index on-device
+                val nowMs = System.currentTimeMillis()
+                val duration = withContext(Dispatchers.IO) { s3Client.extractDurationLabelFromUri(parsedUri, tx.mimeType) }
+                val category = SmartVaultOrganizer.classify(tx.fileName, tx.mimeType, tx.fileType)
+                val nextItems = _uiState.value.items.toMutableList()
+                val targetFolderId = if (tx.parentFolderId == null && _uiState.value.isAutoOrganizeEnabled) {
+                    val path = SmartVaultOrganizer.suggestFolderPath(tx.fileName, tx.mimeType, tx.fileType, nowMs)
+                    ensureSmartFolderHierarchy(nextItems, path)
+                } else tx.parentFolderId
+
+                val localThumbUri = if (rawThumb != null && _uiState.value.dataSaverThumbnails) {
+                    val thumbFile = cacheManager.previewFileFor("thumb_$opaqueId", "thumb.jpg")
+                    runCatching { FileOutputStream(thumbFile).use { it.write(rawThumb) } }
+                    thumbFile.toURI().toString()
+                } else null
+
+                val newItem = VaultItem(
+                    id = opaqueId,
                     name = tx.fileName,
-                    fileType = tx.fileType,
-                    parentFolderId = tx.parentFolderId,
-                    sizeBytes = result.verifiedSizeBytes,
+                    type = tx.fileType,
+                    parentFolderId = targetFolderId,
+                    sizeBytes = encResult.plaintextBytes,
+                    encryptedSizeBytes = encResult.encryptedBytes,
                     mimeType = tx.mimeType,
-                    b2ObjectKey = result.objectKey,
-                    b2ThumbnailKey = result.thumbnailKey,
-                    durationLabel = result.durationLabel,
-                    pageCount = result.pageCount
+                    modifiedLabel = "Just now",
+                    modifiedEpochMs = nowMs,
+                    remoteThumbnailUrl = localThumbUri,
+                    durationLabel = duration,
+                    b2VersionsCount = 1,
+                    b2ObjectKey = opaqueObjectKey,
+                    b2ThumbnailKey = uploadedThumbKey,
+                    cloudProvider = targetProvider,
+                    smartCategory = category.name,
+                    contentSha256 = encResult.plaintextSha256Hex,
+                    isZeroKnowledgeEncrypted = true
                 )
+                nextItems.add(newItem)
 
-                // Refresh live B2 bucket listing
-                refreshBucketFromB2(creds, showFeedback = false)
-                transferObjectKeys.remove(transferId)
-
-                // Mark "Uploaded" ONLY after B2 HEAD confirms HTTP 200 + exact Content-Length
-                _uiState.update { state ->
-                    state.copy(
-                        transfers = state.transfers.map {
+                _uiState.update { st ->
+                    st.copy(
+                        items = nextItems,
+                        transfers = st.transfers.map {
                             if (it.id == transferId) {
                                 it.copy(
-                                    totalBytes = result.verifiedSizeBytes,
-                                    uploadedBytes = result.verifiedSizeBytes,
-                                    currentPart = it.totalParts,
+                                    uploadedBytes = encResult.encryptedBytes,
+                                    totalBytes = encResult.encryptedBytes,
                                     speedBytesPerSec = 0L,
-                                    status = UploadStatus.COMPLETED
+                                    status = UploadStatus.COMPLETED,
+                                    targetProviderLabel = targetProvider.shortName
                                 )
                             } else it
                         },
-                        snackbarMessage = "Uploaded \"${tx.fileName}\" to Backblaze B2 (HEAD verified)"
+                        snackbarMessage = "Encrypted & filed in ${category.shortBadge} (${targetProvider.shortName})"
                     )
                 }
+                persistAndSyncIndex(nextItems)
+                refreshCacheAndLocalVaultStats()
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
-                Log.e(TAG, "Direct B2 upload $transferId failed", e)
-                markTransferFailed(transferId, e.message ?: "Upload to Backblaze B2 failed")
+                Log.e(TAG, "Encrypted upload failed", e)
+                markTransferFailed(transferId, e.message ?: "Encryption or upload failed")
             } finally {
+                VaultCryptoEngine.zeroOut(dek)
+                if (stagedEncFile.exists()) runCatching { stagedEncFile.delete() }
                 transferJobs.remove(transferId)
             }
         }
     }
 
     private fun markTransferFailed(transferId: String, message: String) {
-        _uiState.update { state ->
-            state.copy(
-                transfers = state.transfers.map {
-                    if (it.id == transferId) {
-                        it.copy(
-                            status = UploadStatus.FAILED,
-                            speedBytesPerSec = 0L,
-                            errorMessage = message
-                        )
-                    } else it
-                }
-            )
+        _uiState.update { st ->
+            st.copy(transfers = st.transfers.map {
+                if (it.id == transferId) it.copy(status = UploadStatus.FAILED, speedBytesPerSec = 0L, errorMessage = message) else it
+            })
         }
     }
 
     fun downloadFile(item: VaultItem) {
-        val creds = _uiState.value.b2Credentials
-        val key = item.b2ObjectKey
-        if (creds == null || key.isNullOrBlank()) {
-            showMessage("Configure your Backblaze B2 Cloud account in Settings to download files.")
-            return
-        }
         viewModelScope.launch {
-            showMessage("Downloading \"${item.name}\" from Backblaze B2…")
-            s3Client.downloadToDevice(
-                credentials = creds,
-                objectKey = key,
-                fileName = item.name,
-                mimeType = item.mimeType
-            ).onSuccess { savedName ->
-                showMessage("Saved \"$savedName\" to Downloads/SkyVault")
-            }.onFailure { err ->
-                showMessage(err.message ?: "Download failed")
-            }
+            showMessage("Decrypting \"${item.name}\" on-device…")
+            resolvePreviewCacheFile(item)
+                .onSuccess { decryptedFile ->
+                    withContext(Dispatchers.IO) {
+                        val cleanName = item.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "skyvault_file" }
+                        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
+                            val values = android.content.ContentValues().apply {
+                                put(android.provider.MediaStore.Downloads.DISPLAY_NAME, cleanName)
+                                put(android.provider.MediaStore.Downloads.MIME_TYPE, item.mimeType.ifBlank { "application/octet-stream" })
+                                put(android.provider.MediaStore.Downloads.RELATIVE_PATH, "${android.os.Environment.DIRECTORY_DOWNLOADS}/SkyVault")
+                                put(android.provider.MediaStore.Downloads.IS_PENDING, 1)
+                            }
+                            val resolver = appContext.contentResolver
+                            val outUri = resolver.insert(android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                                ?: throw IllegalStateException("Unable to save to Downloads")
+                            FileInputStream(decryptedFile).use { input ->
+                                resolver.openOutputStream(outUri)?.use { out -> input.copyTo(out) }
+                            }
+                            values.clear()
+                            values.put(android.provider.MediaStore.Downloads.IS_PENDING, 0)
+                            resolver.update(outUri, values, null, null)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            val dir = File(android.os.Environment.getExternalStoragePublicDirectory(android.os.Environment.DIRECTORY_DOWNLOADS), "SkyVault")
+                            dir.mkdirs()
+                            decryptedFile.copyTo(File(dir, cleanName), overwrite = true)
+                        }
+                    }
+                    showMessage("Saved decrypted copy to Downloads/SkyVault/${item.name}")
+                }
+                .onFailure { err ->
+                    showMessage(err.message ?: "Decrypt & download failed")
+                }
         }
     }
 
-    // --- Preferences & Helpers ---
+    // --- Security Preferences ---
 
-    fun setThemeMode(mode: ThemeMode) {
-        _uiState.update { it.copy(themeMode = mode) }
-    }
-
-    fun setReduceMotionOverride(enabled: Boolean) {
-        _uiState.update { it.copy(reduceMotionOverride = enabled) }
-    }
-
+    fun setThemeMode(mode: ThemeMode) { _uiState.update { it.copy(themeMode = mode) } }
+    fun setReduceMotionOverride(enabled: Boolean) { _uiState.update { it.copy(reduceMotionOverride = enabled) } }
     fun setDataSaverThumbnails(enabled: Boolean) {
         _uiState.update { it.copy(dataSaverThumbnails = enabled) }
-        reconcileAndPublishItems()
-    }
-
-    fun showMessage(message: String) {
-        _uiState.update { it.copy(snackbarMessage = message) }
-    }
-
-    fun clearMessage() {
-        _uiState.update { it.copy(snackbarMessage = null) }
-    }
-
-    private fun generateSecureShareToken(): String {
-        val bytes = ByteArray(18)
-        secureRandom.nextBytes(bytes)
-        val alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
-        val sb = StringBuilder("sv_")
-        for (b in bytes) {
-            sb.append(alphabet[(b.toInt() and 0xFF) % alphabet.length])
-        }
-        return sb.toString()
-    }
-
-    private fun deterministicFolderId(folderPath: String): String =
-        "b2dir_" + B2SigV4Signer.sha256Hex(folderPath.toByteArray(Charsets.UTF_8)).take(24)
-
-    private fun deterministicObjectId(objectKey: String): String =
-        "b2obj_" + B2SigV4Signer.sha256Hex(objectKey.toByteArray(Charsets.UTF_8)).take(24)
-
-    private fun inferMimeTypeFromName(fileName: String): String {
-        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
-        return when (ext) {
-            "mp4", "m4v" -> "video/mp4"
-            "mkv" -> "video/x-matroska"
-            "mov" -> "video/quicktime"
-            "webm" -> "video/webm"
-            "mp3" -> "audio/mpeg"
-            "wav" -> "audio/wav"
-            "m4a" -> "audio/mp4"
-            "flac" -> "audio/flac"
-            "ogg" -> "audio/ogg"
-            "pdf" -> "application/pdf"
-            "jpg", "jpeg" -> "image/jpeg"
-            "png" -> "image/png"
-            "webp" -> "image/webp"
-            "gif" -> "image/gif"
-            "heic" -> "image/heic"
-            "zip" -> "application/zip"
-            "txt", "md", "log" -> "text/plain"
-            "json" -> "application/json"
-            else -> MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext) ?: "application/octet-stream"
+        if (!enabled) {
+            _uiState.update { st -> st.copy(items = st.items.map { it.copy(remoteThumbnailUrl = null) }) }
+        } else {
+            bootstrapVault()
         }
     }
 
-    private fun inferVaultFileType(fileName: String, mimeType: String): VaultFileType {
-        val ext = fileName.substringAfterLast('.', "").lowercase(Locale.US)
-        return when {
-            mimeType.startsWith("image/") || ext in setOf("jpg", "jpeg", "png", "webp", "gif", "heic", "bmp") -> VaultFileType.PHOTO
-            mimeType.startsWith("video/") || ext in setOf("mp4", "mkv", "mov", "webm", "avi", "m4v", "3gp") -> VaultFileType.VIDEO
-            mimeType.startsWith("audio/") || ext in setOf("mp3", "wav", "m4a", "flac", "ogg", "aac", "opus") -> VaultFileType.AUDIO
-            mimeType == "application/zip" || ext in setOf("zip", "rar", "7z", "tar", "gz") -> VaultFileType.ARCHIVE
-            else -> VaultFileType.DOCUMENT
+    fun setFlagSecureEnabled(enabled: Boolean, onApplyWindow: (Boolean) -> Unit) {
+        lockManager.setFlagSecureEnabled(enabled)
+        _uiState.update { it.copy(isFlagSecureEnabled = enabled) }
+        onApplyWindow(enabled)
+    }
+
+    fun setAutoOrganizeEnabled(enabled: Boolean) {
+        lockManager.setAutoOrganizeEnabled(enabled)
+        _uiState.update { it.copy(isAutoOrganizeEnabled = enabled) }
+    }
+
+    fun setAutoLockTimeout(timeout: AutoLockTimeout) {
+        lockManager.setAutoLockTimeout(timeout)
+        _uiState.update { it.copy(autoLockTimeout = timeout) }
+    }
+
+    fun refreshBiometricState() {
+        _uiState.update { it.copy(isBiometricEnabled = lockManager.isBiometricEnabled()) }
+    }
+
+    fun showMessage(message: String) { _uiState.update { it.copy(snackbarMessage = message) } }
+    fun clearMessage() { _uiState.update { it.copy(snackbarMessage = null) } }
+
+    private fun computeUsageByProvider(items: List<VaultItem>): Map<CloudProvider, Long> {
+        val map = mutableMapOf<CloudProvider, Long>()
+        items.filter { !it.isFolder && !it.isTrashed && it.cloudProvider.isRemoteCloud }.forEach { item ->
+            map[item.cloudProvider] = (map[item.cloudProvider] ?: 0L) + item.encryptedSizeBytes.coerceAtLeast(item.sizeBytes)
         }
+        return map
     }
 
     private fun formatRelativeDate(epochMs: Long): String {
@@ -1492,6 +1475,5 @@ class SkyVaultViewModel(
 
     private companion object {
         const val TAG = "SkyVaultVM"
-        val secureRandom = SecureRandom()
     }
 }

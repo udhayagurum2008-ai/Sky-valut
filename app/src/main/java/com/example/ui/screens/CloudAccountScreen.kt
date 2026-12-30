@@ -2,6 +2,9 @@ package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,6 +20,8 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -29,6 +34,7 @@ import androidx.compose.material.icons.rounded.Key
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
@@ -38,10 +44,13 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -51,51 +60,66 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
-import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.text.input.VisualTransformation
 import androidx.compose.ui.unit.dp
-import com.example.R
 import com.example.data.B2ConnectionStatus
 import com.example.data.B2ConnectionTestResult
-import com.example.data.B2Credentials
+import com.example.data.CloudAccountConfig
+import com.example.data.CloudProvider
+import com.example.data.ProviderPoolStatus
+import com.example.model.VaultFormatters
 import com.example.ui.components.GlassCard
 import com.example.ui.theme.SkyVaultTheme
 import com.example.ui.theme.VaultCyan
+import com.example.ui.theme.VaultGold
 import com.example.ui.theme.VaultIndigo
 
 @Composable
 fun CloudAccountScreen(
-    initialCredentials: B2Credentials?,
+    cloudAccounts: Map<CloudProvider, CloudAccountConfig>,
+    poolStatuses: List<ProviderPoolStatus>,
     connectionTestResult: B2ConnectionTestResult?,
     isTestingConnection: Boolean,
     onBack: () -> Unit,
-    onTestConnection: (B2Credentials) -> Unit,
-    onSaveCredentials: (B2Credentials) -> Unit,
-    onClearCredentials: () -> Unit
+    onTestConnection: (CloudAccountConfig) -> Unit,
+    onSaveAccount: (CloudAccountConfig) -> Unit,
+    onToggleProviderEnabled: (CloudProvider, Boolean) -> Unit,
+    onRemoveProvider: (CloudProvider) -> Unit
 ) {
     BackHandler { onBack() }
-
     val colors = SkyVaultTheme.colors
 
-    var keyId by remember(initialCredentials) { mutableStateOf(initialCredentials?.keyId.orEmpty()) }
-    var appKey by remember(initialCredentials) { mutableStateOf(initialCredentials?.appKey.orEmpty()) }
-    var bucketName by remember(initialCredentials) { mutableStateOf(initialCredentials?.bucketName.orEmpty()) }
-    var endpointUrl by remember(initialCredentials) {
-        mutableStateOf(initialCredentials?.endpointUrl.orEmpty())
-    }
-    var showAppKey by remember { mutableStateOf(false) }
-    var confirmClear by remember { mutableStateOf(false) }
+    var selectedProvider by remember { mutableStateOf(CloudProvider.ORACLE_OCI) }
+    val existing = cloudAccounts[selectedProvider]
 
-    val draftCredentials = B2Credentials(
+    var keyId by remember(selectedProvider, existing) { mutableStateOf(existing?.keyId.orEmpty()) }
+    var secretKey by remember(selectedProvider, existing) { mutableStateOf(existing?.secretKey.orEmpty()) }
+    var bucketName by remember(selectedProvider, existing) { mutableStateOf(existing?.bucketName.orEmpty()) }
+    var endpointUrl by remember(selectedProvider, existing) { mutableStateOf(existing?.endpointUrl.orEmpty()) }
+    var regionOverride by remember(selectedProvider, existing) { mutableStateOf(existing?.regionOverride.orEmpty()) }
+    var showSecret by remember { mutableStateOf(false) }
+    var confirmRemove by remember { mutableStateOf(false) }
+
+    val totalUsed = poolStatuses.sumOf { it.usedBytes }
+    val totalSafe = poolStatuses.filter { it.isConfigured && it.isEnabled }.sumOf { it.safeCapBytes }
+        .takeIf { it > 0L } ?: CloudProvider.TOTAL_SAFE_FREE_POOL_BYTES
+    val poolFraction = (totalUsed.toFloat() / totalSafe.toFloat()).coerceIn(0f, 1f)
+
+    val draftConfig = CloudAccountConfig(
+        provider = selectedProvider,
         keyId = keyId,
-        appKey = appKey,
+        secretKey = secretKey,
         bucketName = bucketName,
-        endpointUrl = endpointUrl
+        endpointUrl = endpointUrl,
+        regionOverride = regionOverride,
+        safeCapBytes = selectedProvider.safeCapBytes,
+        enabled = existing?.enabled ?: true
     )
 
     Box(
@@ -112,17 +136,14 @@ fun CloudAccountScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 40.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            item(key = "cloud_account_header") {
+            item(key = "header") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("cloud_account_back_button")
-                    ) {
+                    IconButton(onClick = onBack, modifier = Modifier.testTag("cloud_account_back_button")) {
                         Icon(
-                            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                            Icons.AutoMirrored.Rounded.ArrowBack,
                             contentDescription = "Back",
                             tint = MaterialTheme.colorScheme.onBackground
                         )
@@ -130,12 +151,12 @@ fun CloudAccountScreen(
                     Spacer(modifier = Modifier.width(6.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
-                            text = stringResource(id = R.string.settings_cloud_account_title),
+                            text = "Multi-Cloud Free Pool",
                             style = MaterialTheme.typography.headlineSmall,
                             color = MaterialTheme.colorScheme.onBackground
                         )
                         Text(
-                            text = "Backblaze B2 (S3-Compatible API)",
+                            text = "Direct phone-to-S3 • Encrypted before leaving device",
                             style = MaterialTheme.typography.bodySmall,
                             color = colors.mutedText
                         )
@@ -143,34 +164,118 @@ fun CloudAccountScreen(
                 }
             }
 
-            item(key = "cloud_account_security_banner") {
+            // Combined 38 GB Safe Free Pool Gauge
+            item(key = "pool_overview") {
                 GlassCard(
                     modifier = Modifier.fillMaxWidth(),
+                    cornerRadius = 20.dp,
                     accentBorder = VaultCyan.copy(alpha = 0.4f)
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(16.dp),
-                        verticalAlignment = Alignment.CenterVertically
+                    Column(
+                        modifier = Modifier.padding(18.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.Lock,
-                            contentDescription = null,
-                            tint = VaultCyan,
-                            modifier = Modifier.size(22.dp)
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("Combined Safe Pool", style = MaterialTheme.typography.titleMedium)
+                            Text(
+                                "${VaultFormatters.formatSize(totalUsed)} / ${VaultFormatters.formatGbNumber(totalSafe)} GB",
+                                style = MaterialTheme.typography.labelMedium.copy(fontFeatureSettings = "tnum"),
+                                color = VaultCyan
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { poolFraction },
+                            color = VaultCyan,
+                            trackColor = VaultCyan.copy(alpha = 0.16f),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(7.dp)
+                                .clip(CircleShape)
                         )
-                        Spacer(modifier = Modifier.width(12.dp))
                         Text(
-                            text = "Credentials are encrypted on-device with Android Keystore (AES-256-GCM) and excluded from cloud backups. Files stream directly between your device and Backblaze B2.",
+                            "Option 2 combines Oracle Cloud (20 GB free, 19 GB safe cap) + Backblaze B2 (10 GB free, 9.5 GB cap) + Cloudflare R2 (10 GB free, 9.5 GB cap). Uploads auto-route to the bucket with the most safe headroom.",
                             style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurface
+                            color = colors.mutedText
                         )
+                        poolStatuses.forEach { st ->
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(8.dp)
+                                            .clip(CircleShape)
+                                            .background(if (st.isConfigured && st.isEnabled) colors.success else colors.mutedText.copy(alpha = 0.5f))
+                                    )
+                                    Spacer(modifier = Modifier.width(8.dp))
+                                    Text(
+                                        "${st.provider.shortName} (${VaultFormatters.formatGbNumber(st.safeCapBytes)} GB cap)",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                                Text(
+                                    if (st.isConfigured) "${VaultFormatters.formatSize(st.usedBytes)} • ${st.fileCount} files" else "Not connected",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (st.isConfigured) colors.success else colors.mutedText
+                                )
+                            }
+                        }
                     }
                 }
             }
 
-            item(key = "cloud_account_form") {
+            // Provider Selector Chips
+            item(key = "provider_tabs") {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    CloudProvider.remoteProviders.forEach { provider ->
+                        val isSel = provider == selectedProvider
+                        val configured = cloudAccounts.containsKey(provider)
+                        Surface(
+                            shape = RoundedCornerShape(14.dp),
+                            color = if (isSel) VaultIndigo.copy(alpha = 0.22f) else colors.glassSurface,
+                            border = BorderStroke(
+                                width = if (isSel) 1.5.dp else 1.dp,
+                                color = if (isSel) VaultCyan else colors.glassBorder
+                            ),
+                            modifier = Modifier.clickable { selectedProvider = provider }
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(
+                                    imageVector = if (configured) Icons.Rounded.CheckCircle else Icons.Rounded.Public,
+                                    contentDescription = null,
+                                    tint = if (configured) colors.success else if (isSel) VaultCyan else colors.mutedText,
+                                    modifier = Modifier.size(16.dp)
+                                )
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = "${provider.shortName} • ${VaultFormatters.formatGbNumber(provider.safeCapBytes)}G",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    color = if (isSel) Color.White else MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Selected Provider Honest Setup Note & Form
+            item(key = "provider_form") {
                 GlassCard(modifier = Modifier.fillMaxWidth(), cornerRadius = 20.dp) {
                     Column(
                         modifier = Modifier
@@ -178,14 +283,55 @@ fun CloudAccountScreen(
                             .padding(18.dp),
                         verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = selectedProvider.displayName,
+                                    style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold)
+                                )
+                                Text(
+                                    text = selectedProvider.signupNote,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.mutedText
+                                )
+                            }
+                            if (existing != null) {
+                                Switch(
+                                    checked = existing.enabled,
+                                    onCheckedChange = { onToggleProviderEnabled(selectedProvider, it) },
+                                    colors = SwitchDefaults.colors(checkedThumbColor = Color.White, checkedTrackColor = colors.success)
+                                )
+                            }
+                        }
+
+                        Surface(
+                            shape = RoundedCornerShape(12.dp),
+                            color = Color(0x1AE5C17B),
+                            border = BorderStroke(1.dp, VaultGold.copy(alpha = 0.4f))
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(10.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Icon(Icons.Rounded.Lock, contentDescription = null, tint = VaultGold, modifier = Modifier.size(16.dp))
+                                Spacer(modifier = Modifier.width(8.dp))
+                                Text(
+                                    "Zero-knowledge: ${selectedProvider.shortName} receives ONLY encrypted UUID.enc blobs. Keys are saved in Android Keystore (AES-256-GCM).",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                            }
+                        }
+
                         OutlinedTextField(
                             value = keyId,
                             onValueChange = { keyId = it },
-                            label = { Text(stringResource(id = R.string.cloud_account_key_id)) },
-                            placeholder = { Text("004xxxxxxxxxxxxxxx0000000001") },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Key, contentDescription = null, tint = VaultCyan)
-                            },
+                            label = { Text("Access Key / Key ID") },
+                            leadingIcon = { Icon(Icons.Rounded.Key, contentDescription = null, tint = VaultCyan) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
@@ -194,29 +340,19 @@ fun CloudAccountScreen(
                         )
 
                         OutlinedTextField(
-                            value = appKey,
-                            onValueChange = { appKey = it },
-                            label = { Text(stringResource(id = R.string.cloud_account_app_key)) },
-                            placeholder = { Text("K004xxxxxxxxxxxxxxxxxxxxxxxxxxx") },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Lock, contentDescription = null, tint = VaultIndigo)
-                            },
+                            value = secretKey,
+                            onValueChange = { secretKey = it },
+                            label = { Text("Secret Key / Application Key") },
+                            leadingIcon = { Icon(Icons.Rounded.Lock, contentDescription = null, tint = VaultIndigo) },
                             trailingIcon = {
-                                IconButton(
-                                    onClick = { showAppKey = !showAppKey },
-                                    modifier = Modifier.testTag("cloud_account_toggle_app_key_visibility")
-                                ) {
+                                IconButton(onClick = { showSecret = !showSecret }) {
                                     Icon(
-                                        imageVector = if (showAppKey) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
-                                        contentDescription = if (showAppKey) "Hide Application Key" else "Show Application Key"
+                                        if (showSecret) Icons.Rounded.VisibilityOff else Icons.Rounded.Visibility,
+                                        contentDescription = "Toggle key visibility"
                                     )
                                 }
                             },
-                            visualTransformation = if (showAppKey) {
-                                VisualTransformation.None
-                            } else {
-                                PasswordVisualTransformation()
-                            },
+                            visualTransformation = if (showSecret) VisualTransformation.None else PasswordVisualTransformation(),
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
@@ -228,11 +364,8 @@ fun CloudAccountScreen(
                         OutlinedTextField(
                             value = bucketName,
                             onValueChange = { bucketName = it },
-                            label = { Text(stringResource(id = R.string.cloud_account_bucket)) },
-                            placeholder = { Text("my-private-skyvault") },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Storage, contentDescription = null, tint = VaultCyan)
-                            },
+                            label = { Text("Private Bucket Name") },
+                            leadingIcon = { Icon(Icons.Rounded.Storage, contentDescription = null, tint = VaultCyan) },
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
                             modifier = Modifier
@@ -243,15 +376,12 @@ fun CloudAccountScreen(
                         OutlinedTextField(
                             value = endpointUrl,
                             onValueChange = { endpointUrl = it },
-                            label = { Text(stringResource(id = R.string.cloud_account_endpoint)) },
-                            placeholder = { Text("https://s3.us-west-004.backblazeb2.com") },
+                            label = { Text("HTTPS S3 Endpoint URL") },
+                            placeholder = { Text(selectedProvider.endpointHint) },
                             supportingText = {
-                                val region = draftCredentials.region
-                                Text("Example: https://s3.us-west-004.backblazeb2.com • Region: $region")
+                                Text("Auto region: ${draftConfig.resolvedRegion} • HTTPS required")
                             },
-                            leadingIcon = {
-                                Icon(Icons.Rounded.Link, contentDescription = null, tint = VaultIndigo)
-                            },
+                            leadingIcon = { Icon(Icons.Rounded.Link, contentDescription = null, tint = VaultIndigo) },
                             keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Uri),
                             singleLine = true,
                             shape = RoundedCornerShape(14.dp),
@@ -260,76 +390,49 @@ fun CloudAccountScreen(
                                 .testTag("cloud_account_endpoint_input")
                         )
 
-                        // Connection status feedback card
+                        OutlinedTextField(
+                            value = regionOverride,
+                            onValueChange = { regionOverride = it },
+                            label = { Text("Region Override (optional)") },
+                            placeholder = { Text(selectedProvider.defaultRegion) },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+
                         if (isTestingConnection || connectionTestResult != null) {
-                            val status = if (isTestingConnection) {
-                                B2ConnectionStatus.TESTING
-                            } else {
-                                connectionTestResult?.status ?: B2ConnectionStatus.IDLE
-                            }
-                            val statusColor = when (status) {
+                            val status = if (isTestingConnection) B2ConnectionStatus.TESTING else (connectionTestResult?.status ?: B2ConnectionStatus.IDLE)
+                            val sColor = when (status) {
                                 B2ConnectionStatus.CONNECTED -> colors.success
                                 B2ConnectionStatus.TESTING -> VaultCyan
-                                B2ConnectionStatus.INVALID_CREDENTIALS,
-                                B2ConnectionStatus.BUCKET_NOT_FOUND,
-                                B2ConnectionStatus.NETWORK_ERROR -> colors.danger
                                 B2ConnectionStatus.IDLE -> colors.mutedText
+                                else -> colors.danger
                             }
-                            val statusTitle = when (status) {
-                                B2ConnectionStatus.CONNECTED -> "Connected"
-                                B2ConnectionStatus.TESTING -> "Testing connection…"
-                                B2ConnectionStatus.INVALID_CREDENTIALS -> "Invalid credentials / permissions"
-                                B2ConnectionStatus.BUCKET_NOT_FOUND -> "Bucket not found"
-                                B2ConnectionStatus.NETWORK_ERROR -> "Network / endpoint error"
-                                B2ConnectionStatus.IDLE -> ""
-                            }
-
                             Surface(
-                                shape = RoundedCornerShape(14.dp),
-                                color = statusColor.copy(alpha = 0.14f),
-                                border = BorderStroke(1.dp, statusColor.copy(alpha = 0.4f)),
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .testTag("cloud_account_status_card")
+                                shape = RoundedCornerShape(12.dp),
+                                color = sColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, sColor.copy(alpha = 0.4f)),
+                                modifier = Modifier.fillMaxWidth()
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(14.dp),
+                                    modifier = Modifier.padding(12.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
                                     if (isTestingConnection) {
-                                        CircularProgressIndicator(
-                                            color = VaultCyan,
-                                            strokeWidth = 2.5.dp,
-                                            modifier = Modifier.size(20.dp)
-                                        )
+                                        CircularProgressIndicator(color = VaultCyan, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                                     } else {
                                         Icon(
-                                            imageVector = if (status == B2ConnectionStatus.CONNECTED) {
-                                                Icons.Rounded.CheckCircle
-                                            } else {
-                                                Icons.Rounded.ErrorOutline
-                                            },
+                                            if (status == B2ConnectionStatus.CONNECTED) Icons.Rounded.CheckCircle else Icons.Rounded.ErrorOutline,
                                             contentDescription = null,
-                                            tint = statusColor,
-                                            modifier = Modifier.size(22.dp)
+                                            tint = sColor
                                         )
                                     }
-                                    Spacer(modifier = Modifier.width(12.dp))
-                                    Column(modifier = Modifier.weight(1f)) {
-                                        Text(
-                                            text = statusTitle,
-                                            style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
-                                            color = statusColor
-                                        )
-                                        if (!isTestingConnection && !connectionTestResult?.message.isNullOrBlank()) {
-                                            Spacer(modifier = Modifier.height(2.dp))
-                                            Text(
-                                                text = connectionTestResult?.message.orEmpty(),
-                                                style = MaterialTheme.typography.bodySmall,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
-                                        }
-                                    }
+                                    Spacer(modifier = Modifier.width(10.dp))
+                                    Text(
+                                        text = if (isTestingConnection) "Testing ${selectedProvider.shortName}…" else connectionTestResult?.message.orEmpty(),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurface
+                                    )
                                 }
                             }
                         }
@@ -339,108 +442,74 @@ fun CloudAccountScreen(
                             horizontalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             OutlinedButton(
-                                onClick = { onTestConnection(draftCredentials) },
+                                onClick = { onTestConnection(draftConfig) },
                                 enabled = !isTestingConnection,
                                 shape = RoundedCornerShape(14.dp),
                                 border = BorderStroke(1.dp, VaultCyan.copy(alpha = 0.6f)),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(50.dp)
-                                    .testTag("cloud_account_test_button")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.NetworkCheck,
-                                    contentDescription = null,
-                                    tint = VaultCyan,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Icon(Icons.Rounded.NetworkCheck, contentDescription = null, tint = VaultCyan, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = stringResource(id = R.string.cloud_account_test_btn),
-                                    color = VaultCyan
-                                )
+                                Text("Test", color = VaultCyan)
                             }
-
                             Button(
-                                onClick = { onSaveCredentials(draftCredentials) },
+                                onClick = { onSaveAccount(draftConfig) },
                                 enabled = !isTestingConnection,
                                 shape = RoundedCornerShape(14.dp),
                                 colors = ButtonDefaults.buttonColors(containerColor = VaultIndigo),
                                 modifier = Modifier
                                     .weight(1f)
                                     .height(50.dp)
-                                    .testTag("cloud_account_save_button")
                             ) {
-                                Icon(
-                                    imageVector = Icons.Rounded.CloudDone,
-                                    contentDescription = null,
-                                    tint = Color.White,
-                                    modifier = Modifier.size(18.dp)
-                                )
+                                Icon(Icons.Rounded.CloudDone, contentDescription = null, tint = Color.White, modifier = Modifier.size(18.dp))
                                 Spacer(modifier = Modifier.width(6.dp))
-                                Text(
-                                    text = stringResource(id = R.string.cloud_account_save_btn),
-                                    color = Color.White
-                                )
+                                Text("Save & Encrypt", color = Color.White)
                             }
                         }
                     }
                 }
             }
 
-            if (initialCredentials != null) {
-                item(key = "cloud_account_clear") {
+            if (existing != null) {
+                item(key = "remove_provider") {
                     OutlinedButton(
-                        onClick = { confirmClear = true },
-                        shape = RoundedCornerShape(16.dp),
+                        onClick = { confirmRemove = true },
+                        shape = RoundedCornerShape(14.dp),
                         border = BorderStroke(1.dp, colors.danger.copy(alpha = 0.55f)),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("cloud_account_clear_button")
+                            .height(48.dp)
                     ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = null,
-                            tint = colors.danger,
-                            modifier = Modifier.size(18.dp)
-                        )
+                        Icon(Icons.Rounded.DeleteOutline, contentDescription = null, tint = colors.danger, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(
-                            text = stringResource(id = R.string.cloud_account_clear_btn),
-                            color = colors.danger
-                        )
+                        Text("Remove ${selectedProvider.shortName} Keys", color = colors.danger)
                     }
                 }
             }
         }
     }
 
-    if (confirmClear) {
+    if (confirmRemove) {
         AlertDialog(
-            onDismissRequest = { confirmClear = false },
-            title = { Text("Remove Backblaze B2 credentials?") },
+            onDismissRequest = { confirmRemove = false },
+            title = { Text("Remove ${selectedProvider.shortName} credentials?") },
             text = {
-                Text("This clears your encrypted Backblaze B2 keys from this device. Files already stored in your Backblaze B2 bucket will not be deleted.")
+                Text("Clears the encrypted API keys from this phone. Encrypted blobs inside your ${selectedProvider.shortName} bucket are not deleted.")
             },
             confirmButton = {
                 TextButton(
                     onClick = {
-                        confirmClear = false
-                        keyId = ""
-                        appKey = ""
-                        bucketName = ""
-                        endpointUrl = ""
-                        onClearCredentials()
+                        confirmRemove = false
+                        onRemoveProvider(selectedProvider)
                     }
                 ) {
                     Text("Remove", color = colors.danger)
                 }
             },
             dismissButton = {
-                TextButton(onClick = { confirmClear = false }) {
-                    Text("Cancel")
-                }
+                TextButton(onClick = { confirmRemove = false }) { Text("Cancel") }
             }
         )
     }

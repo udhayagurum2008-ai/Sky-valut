@@ -153,20 +153,31 @@ fun PreviewScreen(
 
     fun launchOpenWith(target: VaultItem) {
         scope.launch {
-            resolvePreviewUrl(target)
-                .onSuccess { presignedUrl ->
-                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(Uri.parse(presignedUrl), target.mimeType.ifBlank { "*/*" })
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            resolvePreviewCacheFile(target)
+                .onSuccess { decryptedFile ->
+                    val exportDir = File(context.cacheDir, "shared_exports").apply { mkdirs() }
+                    val safeName = target.name.replace(Regex("[\\\\/:*?\"<>|]"), "_").ifBlank { "vault_file" }
+                    val exportFile = File(exportDir, safeName)
+                    withContext(Dispatchers.IO) {
+                        decryptedFile.copyTo(exportFile, overwrite = true)
                     }
-                    val chooser = Intent.createChooser(viewIntent, "Open with")
+                    val contentUri = androidx.core.content.FileProvider.getUriForFile(
+                        context,
+                        "${context.packageName}.fileprovider",
+                        exportFile
+                    )
+                    val viewIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(contentUri, target.mimeType.ifBlank { "*/*" })
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                    }
+                    val chooser = Intent.createChooser(viewIntent, "Open decrypted copy with")
                     runCatching { context.startActivity(chooser) }
                         .onFailure {
-                            Toast.makeText(context, "No external app found to open ${target.name}", Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, "No app found to open ${target.name}", Toast.LENGTH_SHORT).show()
                         }
                 }
                 .onFailure { err ->
-                    Toast.makeText(context, err.message ?: "Unable to create 6-hour stream URL", Toast.LENGTH_SHORT).show()
+                    Toast.makeText(context, err.message ?: "Unable to decrypt file", Toast.LENGTH_SHORT).show()
                 }
         }
     }
@@ -344,7 +355,7 @@ fun PreviewScreen(
             onDismissRequest = { confirmDeleteItem = null },
             title = { Text("Move to Trash?") },
             text = {
-                Text("\"${target.name}\" will be moved to Trash. You can restore it within 30 days or permanently delete all Backblaze B2 versions from Trash.")
+                Text("\"${target.name}\" will be moved to Trash. You can restore it within 30 days or permanently erase it from ${target.cloudProvider.shortName}.")
             },
             confirmButton = {
                 TextButton(

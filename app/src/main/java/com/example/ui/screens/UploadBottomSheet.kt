@@ -80,7 +80,8 @@ fun UploadBottomSheet(
     onEnqueuePickedFile: (fileName: String, mimeType: String, sizeBytes: Long, localUri: String?) -> Unit,
     onPause: (String) -> Unit,
     onResumeOrRetry: (String) -> Unit,
-    onCancel: (String) -> Unit
+    onCancel: (String) -> Unit,
+    onBeforeSystemPicker: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val colors = SkyVaultTheme.colors
@@ -131,7 +132,7 @@ fun UploadBottomSheet(
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "${VaultFormatters.formatGbNumber(storageSummary.usedBytes)} / 1000 GB used • 10 MB resumable multipart",
+                        text = "${VaultFormatters.formatGbNumber(storageSummary.usedBytes)} / ${VaultFormatters.formatGbNumber(storageSummary.limitBytes)} GB safe pool • AES-256-GCM",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.mutedText
                     )
@@ -141,13 +142,13 @@ fun UploadBottomSheet(
                 }
             }
 
-            // Live Direct Backblaze B2 S3 Status Banner
+            // Live Zero-Knowledge & Multi-Cloud Pool Status Banner
             Surface(
                 shape = RoundedCornerShape(14.dp),
-                color = if (isB2ServerConnected) colors.success.copy(alpha = 0.14f) else colors.warning.copy(alpha = 0.14f),
+                color = if (isB2ServerConnected) colors.success.copy(alpha = 0.14f) else VaultCyan.copy(alpha = 0.12f),
                 border = BorderStroke(
                     1.dp,
-                    if (isB2ServerConnected) colors.success.copy(alpha = 0.35f) else colors.warning.copy(alpha = 0.4f)
+                    if (isB2ServerConnected) colors.success.copy(alpha = 0.35f) else VaultCyan.copy(alpha = 0.38f)
                 )
             ) {
                 Row(
@@ -159,15 +160,15 @@ fun UploadBottomSheet(
                     Icon(
                         imageVector = if (isB2ServerConnected) Icons.Rounded.CloudDone else Icons.Rounded.Info,
                         contentDescription = null,
-                        tint = if (isB2ServerConnected) colors.success else colors.warning,
+                        tint = if (isB2ServerConnected) colors.success else VaultCyan,
                         modifier = Modifier.size(18.dp)
                     )
                     Spacer(modifier = Modifier.width(10.dp))
                     Text(
                         text = if (isB2ServerConnected) {
-                            "Direct Backblaze B2 S3 streaming active • HEAD size-verified"
+                            "Files are encrypted locally (AES-256-GCM) & auto-organized before routing to your multi-cloud pool."
                         } else {
-                            "Set up your Backblaze B2 credentials in Settings → Cloud account before uploading"
+                            "Encrypted locally on-device (AES-256-GCM). Connect Oracle / B2 / R2 in Settings anytime to sync to cloud."
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurface
@@ -184,6 +185,7 @@ fun UploadBottomSheet(
                     label = stringResource(id = R.string.upload_pick_photos),
                     accent = colors.photoAccent,
                     onClick = {
+                        onBeforeSystemPicker()
                         photoPickerLauncher.launch(
                             PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageAndVideo)
                         )
@@ -197,6 +199,7 @@ fun UploadBottomSheet(
                     label = stringResource(id = R.string.upload_pick_files),
                     accent = VaultIndigo,
                     onClick = {
+                        onBeforeSystemPicker()
                         documentPickerLauncher.launch(arrayOf("*/*"))
                     },
                     modifier = Modifier
@@ -370,11 +373,12 @@ private fun TransferRowCard(
                     val subtitle = when (transfer.status) {
                         UploadStatus.UPLOADING -> {
                             val pct = (transfer.progress * 100).toInt()
-                            "$pct% • ${VaultFormatters.formatSpeed(transfer.speedBytesPerSec)} • ${VaultFormatters.formatEta(transfer.remainingSeconds)}"
+                            val providerSuffix = if (transfer.targetProviderLabel.isNotBlank()) " • ${transfer.targetProviderLabel}" else ""
+                            "${transfer.phaseLabel} $pct%$providerSuffix • ${VaultFormatters.formatSpeed(transfer.speedBytesPerSec)}"
                         }
                         UploadStatus.PAUSED -> "Paused • ${VaultFormatters.formatSize(transfer.uploadedBytes)} of ${VaultFormatters.formatSize(transfer.totalBytes)}"
                         UploadStatus.FAILED -> transfer.errorMessage ?: "Upload failed • Tap retry"
-                        UploadStatus.COMPLETED -> "Uploaded • Verified ${VaultFormatters.formatSize(transfer.totalBytes)}"
+                        UploadStatus.COMPLETED -> "Encrypted & verified • ${VaultFormatters.formatSize(transfer.totalBytes)}${if (transfer.targetProviderLabel.isNotBlank()) " (${transfer.targetProviderLabel})" else ""}"
                     }
                     Text(
                         text = subtitle,

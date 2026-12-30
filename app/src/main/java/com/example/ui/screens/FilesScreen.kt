@@ -1109,19 +1109,11 @@ private fun FileItemActionMenu(
         )
         if (!item.isFolder) {
             DropdownMenuItem(
-                text = { Text("Download to device") },
+                text = { Text("Decrypt & Download") },
                 leadingIcon = { Icon(Icons.Outlined.Download, contentDescription = null) },
                 onClick = {
                     onDismiss()
                     onDownload()
-                }
-            )
-            DropdownMenuItem(
-                text = { Text("Share link…") },
-                leadingIcon = { Icon(Icons.Outlined.Link, contentDescription = null) },
-                onClick = {
-                    onDismiss()
-                    onShare()
                 }
             )
         }

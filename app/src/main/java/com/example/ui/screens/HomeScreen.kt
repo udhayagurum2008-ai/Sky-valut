@@ -30,10 +30,12 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.DeleteOutline
 import androidx.compose.material.icons.outlined.StarBorder
 import androidx.compose.material.icons.rounded.AudioFile
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Star
+import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material.icons.rounded.Videocam
 import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
@@ -91,6 +93,8 @@ fun HomeScreen(
     onOpenAllFiles: () -> Unit,
     onRefresh: () -> Unit,
     onOpenUpload: () -> Unit = {},
+    onOpenSmartInsights: () -> Unit = {},
+    onOpenSecurityCenter: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colors = SkyVaultTheme.colors
@@ -118,27 +122,37 @@ fun HomeScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        SkyVaultLogoCanvas(
-                            progress = 1f,
-                            modifier = Modifier.size(34.dp),
-                            strokeWidthDp = 2.6.dp
+                        com.example.ui.components.SkyVaultBrandEmblem(
+                            modifier = Modifier.size(40.dp),
+                            cornerRadius = 12.dp
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column {
                             Text(
                                 text = stringResource(id = R.string.app_name),
-                                style = MaterialTheme.typography.headlineSmall,
+                                style = MaterialTheme.typography.headlineSmall.copy(fontWeight = FontWeight.Bold),
                                 color = MaterialTheme.colorScheme.onBackground
                             )
                             Text(
-                                text = "Welcome back, ${state.user.displayName.substringBefore(" ")}",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colors.mutedText
+                                text = "Zero-Knowledge • AES-256-GCM",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = com.example.ui.theme.VaultGold
                             )
                         }
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = onOpenSecurityCenter,
+                            modifier = Modifier.testTag("home_shield_button")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.VerifiedUser,
+                                contentDescription = "Security Center",
+                                tint = com.example.ui.theme.VaultGold
+                            )
+                        }
+
                         IconButton(
                             onClick = onRefresh,
                             modifier = Modifier.testTag("home_refresh_button")
@@ -172,22 +186,6 @@ fun HomeScreen(
                                     tint = MaterialTheme.colorScheme.onBackground
                                 )
                             }
-                        }
-
-                        Spacer(modifier = Modifier.width(4.dp))
-
-                        Box(
-                            modifier = Modifier
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(Brush.linearGradient(listOf(VaultIndigo, VaultCyan))),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Text(
-                                text = state.user.initials,
-                                style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.Bold),
-                                color = Color.White
-                            )
                         }
                     }
                 }
@@ -230,6 +228,68 @@ fun HomeScreen(
                 item(key = "storage_ring_card") {
                     StaggeredEntrance(index = 0) {
                         StorageRingCard(summary = summary)
+                    }
+                }
+
+                // Smart Auto-Organizer Quick Hub Card
+                item(key = "smart_organizer_card") {
+                    val unorganized = state.unorganizedFilesCount
+                    val dupes = state.insightReport.duplicates.size
+                    GlassCard(
+                        modifier = Modifier.fillMaxWidth(),
+                        cornerRadius = 18.dp,
+                        accentBorder = com.example.ui.theme.VaultGold.copy(alpha = 0.42f),
+                        onClick = onOpenSmartInsights
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 14.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(42.dp)
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(com.example.ui.theme.VaultGold.copy(alpha = 0.16f)),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = com.example.ui.theme.VaultGold,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = "Smart Auto-Organizer",
+                                    style = MaterialTheme.typography.titleSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = MaterialTheme.colorScheme.onSurface
+                                )
+                                Text(
+                                    text = when {
+                                        unorganized > 0 -> "$unorganized uncategorized • Tap to sort neatly"
+                                        dupes > 0 -> "$dupes duplicate group${if (dupes == 1) "" else "s"} found • Save free space"
+                                        else -> "Everything sorted cleanly on-device"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colors.mutedText
+                                )
+                            }
+                            Surface(
+                                shape = CircleShape,
+                                color = com.example.ui.theme.VaultGold.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = "Open",
+                                    style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.SemiBold),
+                                    color = com.example.ui.theme.VaultGold,
+                                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 5.dp)
+                                )
+                            }
+                        }
                     }
                 }
 
@@ -361,9 +421,9 @@ fun HomeScreen(
                 if (recent.isEmpty()) {
                     item(key = "recent_empty") {
                         EmptyVaultState(
-                            title = "Your vault is ready",
-                            subtitle = "Upload photos, videos, documents, or audio to back them up to your private 1000 GB vault.",
-                            actionLabel = "Upload Files",
+                            title = "Your encrypted vault is ready",
+                            subtitle = "Upload photos, videos, documents, or audio — SkyVault encrypts and organizes everything neatly on-device.",
+                            actionLabel = "Encrypt & Upload",
                             onAction = onOpenUpload
                         )
                     }
@@ -422,7 +482,7 @@ private fun StorageRingCard(summary: StorageSummary) {
                         color = MaterialTheme.colorScheme.onSurface
                     )
                     Text(
-                        text = "${VaultFormatters.formatSize(summary.remainingBytes)} available",
+                        text = "${VaultFormatters.formatSize(summary.remainingBytes)} safe free left",
                         style = MaterialTheme.typography.bodySmall,
                         color = colors.mutedText
                     )
@@ -508,7 +568,7 @@ private fun StorageRingCard(summary: StorageSummary) {
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "of 1000 GB",
+                            text = "of ${VaultFormatters.formatGbNumber(summary.limitBytes)} GB",
                             style = MaterialTheme.typography.labelSmall,
                             color = colors.mutedText
                         )

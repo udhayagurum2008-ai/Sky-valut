@@ -279,7 +279,7 @@ fun TrashScreen(
             onDismissRequest = { confirmEmptyTrash = false },
             title = { Text("Empty Trash permanently?") },
             text = {
-                Text("This permanently deletes all ${trashedItems.size} items and purges every historical file version from Backblaze B2. This cannot be undone.")
+                Text("This permanently deletes all ${trashedItems.size} encrypted items and purges them from your cloud pool / local vault. This cannot be undone.")
             },
             confirmButton = {
                 Button(
@@ -303,7 +303,7 @@ fun TrashScreen(
             onDismissRequest = { confirmPermanentItem = null },
             title = { Text("Delete permanently?") },
             text = {
-                Text("\"${target.name}\" and all ${target.b2VersionsCount} stored B2 version(s) will be permanently removed.")
+                Text("\"${target.name}\" will be permanently erased from ${target.cloudProvider.shortName}.")
             },
             confirmButton = {
                 Button(

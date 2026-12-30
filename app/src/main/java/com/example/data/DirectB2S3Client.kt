@@ -487,14 +487,15 @@ class DirectB2S3Client(
     }
 
     /**
-     * Permanently deletes an object and ALL of its B2 object versions / delete markers.
+     * Permanently deletes an object (and ALL versions on versioned providers like Backblaze B2).
+     * Skips ListObjectVersions on Cloudflare R2 where versioning is unimplemented.
      */
     suspend fun deleteObjectAllVersions(credentials: B2Credentials, objectKey: String): Result<Unit> =
         withContext(Dispatchers.IO) {
             runCatching {
-                val versions = listVersionsForExactKey(credentials, objectKey)
+                val isR2 = credentials.normalizedEndpoint.contains(".r2.cloudflarestorage.com", ignoreCase = true)
+                val versions = if (isR2) emptyList() else listVersionsForExactKey(credentials, objectKey)
                 if (versions.isEmpty()) {
-                    // Fallback single DELETE if versioning is disabled or no versions returned
                     val delReq = B2SigV4Signer.buildSignedRequest(
                         credentials = credentials,
                         method = "DELETE",
@@ -502,7 +503,7 @@ class DirectB2S3Client(
                     )
                     client.newCall(delReq).execute().use { resp ->
                         if (!resp.isSuccessful && resp.code != 404) {
-                            throw IOException("B2 delete failed (HTTP ${resp.code})")
+                            throw IOException("Cloud delete failed (HTTP ${resp.code})")
                         }
                     }
                     return@runCatching
@@ -640,6 +641,102 @@ class DirectB2S3Client(
             }
         }
     }
+
+    /**
+     * Uploads an already-encrypted small byte blob (e.g., encrypted thumbnail or encrypted index manifest)
+     * using opaque `application/octet-stream` content type.
+     */
+    suspend fun putRawBytes(
+        credentials: B2Credentials,
+        objectKey: String,
+        bytes: ByteArray,
+        contentType: String = "application/octet-stream"
+    ): Result<Unit> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = B2SigV4Signer.buildSignedRequest(
+                credentials = credentials,
+                method = "PUT",
+                objectKey = objectKey,
+                extraHeaders = mapOf("Content-Type" to contentType),
+                body = bytes.toRequestBody(contentType.toMediaTypeOrNull()),
+                payloadHash = B2SigV4Signer.sha256Hex(bytes)
+            )
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = resp.body?.string().orEmpty()
+                    throw IOException("Cloud upload failed (HTTP ${resp.code}): ${extractS3ErrorMessage(err)}")
+                }
+            }
+        }
+    }
+
+    /**
+     * Downloads raw bytes for an encrypted object. Returns `null` if the object returns HTTP 404.
+     */
+    suspend fun getRawBytes(
+        credentials: B2Credentials,
+        objectKey: String
+    ): Result<ByteArray?> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = B2SigV4Signer.buildSignedRequest(
+                credentials = credentials,
+                method = "GET",
+                objectKey = objectKey
+            )
+            client.newCall(req).execute().use { resp ->
+                if (resp.code == 404) return@runCatching null
+                if (!resp.isSuccessful) {
+                    val err = resp.body?.string().orEmpty()
+                    throw IOException("Cloud download failed (HTTP ${resp.code}): ${extractS3ErrorMessage(err)}")
+                }
+                resp.body?.bytes() ?: ByteArray(0)
+            }
+        }
+    }
+
+    /**
+     * Streams an encrypted `.enc` object directly to a private staging file (never exposing plaintext or URLs).
+     */
+    suspend fun downloadRawToFile(
+        credentials: B2Credentials,
+        objectKey: String,
+        destFile: File
+    ): Result<Long> = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = B2SigV4Signer.buildSignedRequest(
+                credentials = credentials,
+                method = "GET",
+                objectKey = objectKey
+            )
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    val err = resp.body?.string().orEmpty()
+                    throw IOException("Encrypted download failed (HTTP ${resp.code}): ${extractS3ErrorMessage(err)}")
+                }
+                val stream = resp.body?.byteStream() ?: throw IOException("Empty cloud response stream")
+                destFile.parentFile?.mkdirs()
+                FileOutputStream(destFile).use { out ->
+                    val written = stream.copyTo(out, bufferSize = 64 * 1024)
+                    out.flush()
+                    written
+                }
+            }
+        }
+    }
+
+    fun generateThumbnailBytesFromUri(uri: Uri, mimeType: String): ByteArray? = runCatching {
+        when {
+            mimeType.startsWith("image/") -> decodeScaledImageJpeg(uri)
+            mimeType.startsWith("video/") -> decodeVideoFrameJpeg(uri)
+            else -> null
+        }
+    }.getOrNull()
+
+    fun extractDurationLabelFromUri(uri: Uri, mimeType: String): String? =
+        extractUriMetadataSafe(uri, mimeType).durationLabel
+
+    fun resolveExactUriSizePublic(uri: Uri, fallbackSize: Long): Long =
+        resolveExactUriSize(uri, fallbackSize)
 
     /**
      * Aborts an in-progress persisted multipart upload if the user cancels the transfer.
