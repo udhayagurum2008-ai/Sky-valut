@@ -8,6 +8,7 @@ class B2SigV4SignerTest {
 
     @Test
     fun `rfc3986Encode preserves unreserved chars and encodes spaces and symbols uppercase`() {
+        assertEquals(B2SigV4Signer.sha256Hex(ByteArray(0)), B2SigV4Signer.EMPTY_PAYLOAD_HASH)
         assertEquals("abcXYZ0123-_.~", B2SigV4Signer.rfc3986Encode("abcXYZ0123-_.~"))
         assertEquals("my%20file%2B1%2F2.enc", B2SigV4Signer.rfc3986Encode("my file+1/2.enc"))
     }

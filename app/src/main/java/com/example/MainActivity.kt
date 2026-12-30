@@ -74,6 +74,10 @@ import com.example.viewmodel.SkyVaultViewModel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
+class VaultSetupStateViewModel : androidx.lifecycle.ViewModel() {
+    var pendingRecoveryKey by mutableStateOf<String?>(null)
+}
+
 class MainActivity : FragmentActivity() {
 
     lateinit var lockManager: VaultLockManager
@@ -83,22 +87,15 @@ class MainActivity : FragmentActivity() {
 
     private var lockStateVersion = mutableIntStateOf(0)
     private var suppressAutoLockUntilElapsedMs = 0L
-    private var pendingRecoveryKeyState = mutableStateOf<String?>(null)
-
-    private class RetainedVaultState(val pendingRecoveryKey: String?)
-
-    override fun onRetainCustomNonConfigurationInstance(): Any? {
-        val key = pendingRecoveryKeyState.value
-        return if (key != null) RetainedVaultState(key) else null
-    }
+    private lateinit var setupStateVm: VaultSetupStateViewModel
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         lockManager = VaultLockManager(applicationContext)
         cacheManager = VaultCacheManager(applicationContext)
-        val retained = lastCustomNonConfigurationInstance as? RetainedVaultState
-        if (retained?.pendingRecoveryKey != null && lockManager.isUnlocked()) {
-            pendingRecoveryKeyState.value = retained.pendingRecoveryKey
+        setupStateVm = androidx.lifecycle.ViewModelProvider(this)[VaultSetupStateViewModel::class.java]
+        if (!lockManager.isUnlocked()) {
+            setupStateVm.pendingRecoveryKey = null
         }
         applyFlagSecure(lockManager.isFlagSecureEnabled())
 
@@ -109,8 +106,8 @@ class MainActivity : FragmentActivity() {
                 lockManager = lockManager,
                 cacheManager = cacheManager,
                 lockStateTick = lockStateVersion.intValue,
-                pendingRecoveryKey = pendingRecoveryKeyState.value,
-                onSetPendingRecoveryKey = { pendingRecoveryKeyState.value = it },
+                pendingRecoveryKey = setupStateVm.pendingRecoveryKey,
+                onSetPendingRecoveryKey = { setupStateVm.pendingRecoveryKey = it },
                 onLockStateChanged = { lockStateVersion.intValue++ },
                 onApplyFlagSecure = ::applyFlagSecure,
                 onSuppressNextAutoLock = {
@@ -150,7 +147,7 @@ class MainActivity : FragmentActivity() {
     }
 
     fun lockVaultAndWipe() {
-        pendingRecoveryKeyState.value = null
+        if (::setupStateVm.isInitialized) setupStateVm.pendingRecoveryKey = null
         lockManager.lock()
         cacheManager.wipeDecryptedTempFilesSync()
         lockStateVersion.intValue++

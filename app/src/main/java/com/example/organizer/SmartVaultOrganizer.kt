@@ -55,7 +55,7 @@ object SmartVaultOrganizer {
 
     private val idKeywords = listOf(
         "aadhaar", "aadhar", "uidai", "pan_card", "pancard", "pan", "passport", "visa",
-        "license", "licence", "driving", "voter", "epic", "birth_cert", "certificate",
+        "license", "licence", "driving", "voter", "epic_card", "epic card", "epic_no", "birth_cert", "certificate",
         "marksheet", "degree", "diploma", "resume", "cv", "curriculum", "contract",
         "agreement", "deed", "kyc", "insurance", "policy"
     )

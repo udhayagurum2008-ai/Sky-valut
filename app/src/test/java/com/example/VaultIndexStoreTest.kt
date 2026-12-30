@@ -18,7 +18,7 @@ class VaultIndexStoreTest {
     @Test
     fun `encrypt and decrypt index manifest preserves items and deletion tombstones`() {
         val dek = VaultCryptoEngine.generateRandomBytes(32)
-        val now = 1_767_000_000_000L
+        val now = System.currentTimeMillis()
         val items = listOf(
             sampleItem("a1", "passport.pdf", now),
             sampleItem("a2", "receipt.png", now - 5_000L)
