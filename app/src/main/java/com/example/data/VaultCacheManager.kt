@@ -52,6 +52,7 @@ class VaultCacheManager(context: Context) {
      * Immediately purges all decrypted preview images, PDFs, media buffers, Coil memory/disk cache,
      * and temporary FileProvider share exports whenever the vault locks.
      */
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun wipeDecryptedTempFilesSync() {
         runCatching {
             val loader = Coil.imageLoader(appContext)
